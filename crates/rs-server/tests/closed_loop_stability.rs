@@ -442,7 +442,7 @@ fn rapid_source_switch_timeline_seek_and_vla_prompt_stress_test() {
             json!({ "source_id": "slam_demo" }),
         ]
     } else {
-        (0..8).map(|_| json!({ "source_id": "slam_demo" })).collect()
+        (0..15).map(|_| json!({ "source_id": "slam_demo" })).collect()
     };
     assert_eq!(switch_plan.len(), 15);
 
