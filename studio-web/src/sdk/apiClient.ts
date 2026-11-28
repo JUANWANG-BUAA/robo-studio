@@ -690,7 +690,6 @@ export class StudioApiClient {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           root_type: req.msg_type,
-          msg_type: req.msg_type,
           schema: req.schema,
           sample_json: req.payload
         })
