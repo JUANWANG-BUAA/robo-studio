@@ -8,10 +8,12 @@
 //! - `cdr`: Pure-Rust OMG CDR (LE/BE) ROS 2 Humble/Jazzy message decoders & encoders
 //! - `cdr_dynamic`: Dynamic ROS 2 `.msg` schema parser & OMG CDR runtime reflection
 //! - `h264`: Pure-Rust ITU-T H.264 Baseline Profile Level 3.0 (`avc1.42001e`) Annex-B encoder
+//! - `h264_nal`: Zero-transcode H.264/H.265 NAL parser, AVCC-to-Annex-B converter & SPS/PPS cache
 //! - `stl_mesh`: Procedural high-detail Binary STL robot meshes for `package://` serving
 //! - `tf`: SE(3) transforms, ZYX Euler <-> Quaternion, SLERP, and kinematic `TfTree`
 //! - `slam`: `PoseGraph` data structures and ATE/RPE trajectory accuracy metrics
 //! - `mcap_reader`: Pure-std + `ruzstd`/`lz4_flex` MCAP v0 reader with O(log N) `BTreeMap` time index
+//! - `mcap_stream`: Out-of-core MCAP v0 disk indexer with bounded LRU chunk cache
 //! - `mcap_writer`: Pure-std streaming MCAP v0 binary writer with IEEE 802.3 CRC-32 verification
 //! - `rosbag1`: Pure-Rust ROS 1 `.bag` v2.0 binary reader (uncompressed + LZ4), decoders & demo generator
 //! - `signals`: Thread-safe multi-source scalar time-series ring buffer (`SignalBus`)
@@ -23,8 +25,10 @@ pub mod cdr;
 pub mod cdr_dynamic;
 pub mod dataset;
 pub mod h264;
+pub mod h264_nal;
 pub mod jpeg;
 pub mod mcap_reader;
+pub mod mcap_stream;
 pub mod mcap_writer;
 pub mod octree;
 pub mod rosbag1;

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robostudio"
+version = "0.5.0"
+description = "Zero-dependency Python push SDK for RoboStudio (SLAM, ROS 1/2, VLA/VLM, 3DGS, WebCodecs H.264)"
+readme = "../../README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+authors = [{ name = "JUANWANG-BUAA" }]
+keywords = ["robotics", "slam", "ros2", "ros1", "vla", "3dgs", "visualization", "mcap"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+
+[project.urls]
+Homepage = "https://github.com/JUANWANG-BUAA/robo-studio"
+Repository = "https://github.com/JUANWANG-BUAA/robo-studio"
+
+[tool.setuptools]
+py-modules = ["robostudio_sdk"]
+packages = ["robostudio"]

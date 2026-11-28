@@ -359,7 +359,6 @@ float32 value
     assert_eq!(codec_init["codec"], "jpeg");
     assert_eq!(codec_init["codec_id"], VIDEO_CODEC_JPEG);
 
-    let mut ws = connect_ws(addr);
     let (code, codec_h264) = http_json(
         addr,
         "POST",
@@ -369,6 +368,8 @@ float32 value
     assert_eq!(code, 200);
     assert_eq!(codec_h264["codec"], "h264");
     assert_eq!(codec_h264["codec_id"], VIDEO_CODEC_H264_ANNEXB);
+
+    let mut ws = connect_ws(addr);
 
     let mut h264_cams_seen = BTreeSet::new();
     let mut front_h264_frame: Option<(u32, u32, Vec<u8>)> = None;

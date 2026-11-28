@@ -38,6 +38,8 @@ const soloCamId = ref<number | null>(null)
 const selectedCodec = ref<'jpeg' | 'h264'>('jpeg')
 const switchingCodec = ref(false)
 const h264DecodeErrors = ref(0)
+const h264IdrCount = ref(0)
+const h264PCount = ref(0)
 const canvasMap = new Map<number, HTMLCanvasElement>()
 
 function createEmptyStats(): Record<number, CamStats> {
@@ -59,6 +61,8 @@ const pendingFrames: Record<number, CompressedVideoFrame | null> = { 0: null, 1:
 
 // Per-camera hardware WebCodecs VideoDecoder instances (Annex-B H.264)
 const h264Decoders = new Map<number, VideoDecoder>()
+// Per-camera IDR sync guard: skip leading delta frames until first keyframe arrives
+const awaitingKeyframe: Record<number, boolean> = { 0: true, 1: true, 2: true, 3: true }
 
 let unsubVideo: (() => void) | null = null
 let metricsTimer: number | null = null
@@ -106,9 +110,9 @@ async function switchStreamCodec(codec: 'jpeg' | 'h264'): Promise<void> {
   switchingCodec.value = true
   selectedCodec.value = codec
   try {
-    if (codec === 'jpeg') {
-      closeAllH264Decoders()
-    }
+    closeAllH264Decoders()
+    h264IdrCount.value = 0
+    h264PCount.value = 0
     await studioStream.setVideoCodec(codec)
   } finally {
     switchingCodec.value = false
@@ -116,6 +120,7 @@ async function switchStreamCodec(codec: 'jpeg' | 'h264'): Promise<void> {
 }
 
 function closeH264Decoder(camId: number): void {
+  awaitingKeyframe[camId] = true
   const dec = h264Decoders.get(camId)
   h264Decoders.delete(camId)
   if (dec && dec.state !== 'closed') {
@@ -128,6 +133,9 @@ function closeH264Decoder(camId: number): void {
 }
 
 function closeAllH264Decoders(): void {
+  for (const cam of CAMERAS) {
+    awaitingKeyframe[cam.camId] = true
+  }
   for (const camId of Array.from(h264Decoders.keys())) {
     closeH264Decoder(camId)
   }
@@ -177,6 +185,7 @@ function ensureH264Decoder(camId: number): VideoDecoder | null {
       codec: 'avc1.42001e',
       optimizeForLatency: true
     })
+    awaitingKeyframe[camId] = true
     h264Decoders.set(camId, decoder)
     return decoder
   } catch (err) {
@@ -188,22 +197,40 @@ function ensureH264Decoder(camId: number): VideoDecoder | null {
 }
 
 function decodeH264AnnexB(frame: CompressedVideoFrame): void {
-  const decoder = ensureH264Decoder(frame.camId)
+  const camId = frame.camId
+  const decoder = ensureH264Decoder(camId)
   if (!decoder || decoder.state !== 'configured') return
-  // Drop stale frames if decoder queue builds up under heavy load
-  if (decoder.decodeQueueSize > 4) return
+
+  // Per-camera keyframe sync guard: never feed leading P-frames before an IDR keyframe
+  if (awaitingKeyframe[camId]) {
+    if (!frame.isKeyframe) return
+    awaitingKeyframe[camId] = false
+  }
+
+  // Drop stale frames if decoder queue builds up under heavy load; resync on next IDR
+  if (decoder.decodeQueueSize > 4) {
+    if (!frame.isKeyframe) {
+      awaitingKeyframe[camId] = true
+    }
+    return
+  }
 
   try {
     const chunk = new EncodedVideoChunk({
-      type: 'key',
+      type: frame.isKeyframe ? 'key' : 'delta',
       timestamp: Math.max(0, Math.round(frame.timestampNs / 1000)),
       data: frame.data
     })
     decoder.decode(chunk)
+    if (frame.isKeyframe) {
+      h264IdrCount.value += 1
+    } else {
+      h264PCount.value += 1
+    }
   } catch (err) {
     h264DecodeErrors.value += 1
-    console.warn(`[MultiCam] H.264 chunk decode failed on CAM${frame.camId}:`, err)
-    closeH264Decoder(frame.camId)
+    console.warn(`[MultiCam] H.264 chunk decode failed on CAM${camId}:`, err)
+    closeH264Decoder(camId)
   }
 }
 
@@ -423,6 +450,13 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="head-right rs-mono">
+        <span
+          v-if="isH264HwActive"
+          class="rs-badge"
+          title="WebCodecs H.264 关键帧 (IDR) / 预测帧 (P) 解码计数"
+        >
+          IDR {{ h264IdrCount }} · P {{ h264PCount }}
+        </span>
         <span class="bw-chip" title="四路压缩视频实时总带宽">
           <strong>{{ totalBandwidthLabel }}</strong>
         </span>

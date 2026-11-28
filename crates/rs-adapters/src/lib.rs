@@ -7,8 +7,10 @@
 //! - `mcap_source`: O(log N) time-travel playback adapter for `.mcap` + sibling KITTI assets
 //! - `simplecar_http`: Pure-std HTTP/1.1 proxy client for `simplecar-rs` REST API
 //! - `dds_rtps`: Native pure-std OMG RTPS 2.3 / DDS UDP discovery & CDR listener
+//! - `dds_frag`: OMG RTPS 2.3 `DATA_FRAG (0x16)` reassembly + `HEARTBEAT`/`ACKNACK`
 //! - `ros1_bridge`: Native pure-std ROS 1 Master XML-RPC + TCPROS client
 
+pub mod dds_frag;
 pub mod dds_rtps;
 pub mod foxglove_ws;
 pub mod mcap_source;

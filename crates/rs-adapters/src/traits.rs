@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use rs_core::mcap_reader::McapRecording;
+use rs_core::mcap_stream::McapStreamStats;
 use rs_core::slam::PoseGraph;
 use rs_core::wire::{
     GaussianSplat, JointStatesPayload, NavGoal, TelemetryTimelinePayload, TfBatchPayload,
@@ -133,6 +134,10 @@ pub trait DataSourceAdapter: Send {
     }
     /// Returns the underlying `McapRecording` if this adapter is backed by an MCAP file (for slicing).
     fn current_mcap_recording(&self) -> Option<&McapRecording> {
+        None
+    }
+    /// Returns live out-of-core MCAP disk-streaming & bounded LRU chunk cache stats, if backed by disk.
+    fn stream_stats(&self) -> Option<McapStreamStats> {
         None
     }
     /// Switches the runtime compressed video codec (`0 = jpeg`, `1 = h264_annexb`).

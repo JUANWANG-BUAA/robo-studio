@@ -29,6 +29,24 @@ pub const VOXEL_FLAG_RESET_MAP: u8 = 0x01;
 pub const SPLAT_FLAG_RESET: u8 = 0x01;
 pub const VIDEO_CODEC_JPEG: u8 = 0;
 pub const VIDEO_CODEC_H264_ANNEXB: u8 = 1;
+pub const VIDEO_CODEC_H265_ANNEXB: u8 = 2;
+pub const VIDEO_FLAG_DELTA_FRAME: u8 = 0x80;
+
+/// Encodes a video codec identifier (`0..=15`) with the keyframe/delta flag (`0x80` = delta).
+#[inline]
+pub fn video_codec_byte(codec: u8, is_keyframe: bool) -> u8 {
+    if is_keyframe {
+        codec & 0x0F
+    } else {
+        (codec & 0x0F) | VIDEO_FLAG_DELTA_FRAME
+    }
+}
+
+/// Decodes a wire video codec byte into `(codec_id, is_keyframe)`.
+#[inline]
+pub fn decode_video_codec_byte(raw: u8) -> (u8, bool) {
+    (raw & 0x0F, (raw & VIDEO_FLAG_DELTA_FRAME) == 0)
+}
 
 /// 14 × f32 LE (`56` bytes): `[cx, cy, cz, sx, sy, sz, qx, qy, qz, qw, r, g, b, opacity]`.
 pub type GaussianSplat = [f32; 14];

@@ -23,11 +23,17 @@ use serde_json::{json, Value};
 
 use rs_core::cdr::{
     decode_compressed_image_cdr, decode_joint_state_cdr, decode_laserscan_cdr, decode_odometry_cdr,
-    decode_pointcloud2_cdr, decode_tf_message_cdr,
+    decode_pointcloud2_cdr, decode_tf_message_cdr, encode_pointcloud2_cdr,
 };
 use rs_core::cdr_dynamic::{
     canonicalize_type_name, decode_cdr_dynamic, encode_cdr_dynamic, extract_numeric_series,
     parse_ros2_msg_schema, SchemaRegistry,
+};
+
+use crate::dds_frag::{
+    build_data_frag_rtps_packets, build_heartbeat_submessage, parse_data_frag_body,
+    parse_heartbeat_body, DataFragHeader, FragReassembler, HeartbeatMsg, SUBMSG_DATA_FRAG,
+    SUBMSG_HEARTBEAT,
 };
 
 pub const DDS_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
@@ -126,6 +132,9 @@ pub struct DdsDiscoverySnapshot {
     pub multicast_active: bool,
     pub packets_received: u64,
     pub cdr_decoded: u64,
+    pub frags_received: u64,
+    pub frags_reassembled: u64,
+    pub heartbeats_received: u64,
     pub participants: Vec<DdsParticipantInfo>,
     pub topics: Vec<DdsTopicInfo>,
     pub last_decoded: Option<DdsDecodedSample>,
@@ -156,6 +165,8 @@ pub enum ParsedRtpsSubmessage {
         inline_type: Option<String>,
         payload: Vec<u8>,
     },
+    DataFrag(DataFragHeader),
+    Heartbeat(HeartbeatMsg),
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +394,16 @@ pub fn parse_rtps_packet(datagram: &[u8]) -> Result<ParsedRtpsPacket, String> {
                     payload,
                 });
             }
+            SUBMSG_DATA_FRAG => {
+                if let Ok(frag) = parse_data_frag_body(flags, body) {
+                    submessages.push(ParsedRtpsSubmessage::DataFrag(frag));
+                }
+            }
+            SUBMSG_HEARTBEAT => {
+                if let Ok(hb) = parse_heartbeat_body(flags, body) {
+                    submessages.push(ParsedRtpsSubmessage::Heartbeat(hb));
+                }
+            }
             _ => {}
         }
     }
@@ -573,12 +594,16 @@ struct DdsState {
     multicast_active: bool,
     packets_received: u64,
     cdr_decoded: u64,
+    frags_received: u64,
+    frags_reassembled: u64,
+    heartbeats_received: u64,
     demo_seq: u32,
     participants: BTreeMap<String, DdsParticipantInfo>,
     topics: BTreeMap<String, DdsTopicInfo>,
     /// Maps `(guid_prefix, writer_entity_id)` -> `(topic, type_name)`
     writer_map: HashMap<([u8; 12], [u8; 4]), (String, String)>,
     schemas: HashMap<String, SchemaRegistry>,
+    frag_reassembler: FragReassembler,
     last_decoded: Option<DdsDecodedSample>,
 }
 
@@ -595,11 +620,15 @@ impl DdsState {
             multicast_active: false,
             packets_received: 0,
             cdr_decoded: 0,
+            frags_received: 0,
+            frags_reassembled: 0,
+            heartbeats_received: 0,
             demo_seq: 0,
             participants: BTreeMap::new(),
             topics: BTreeMap::new(),
             writer_map: HashMap::new(),
             schemas,
+            frag_reassembler: FragReassembler::default(),
             last_decoded: None,
         }
     }
@@ -617,6 +646,9 @@ impl DdsState {
             multicast_active: self.multicast_active,
             packets_received: self.packets_received,
             cdr_decoded: self.cdr_decoded,
+            frags_received: self.frags_received,
+            frags_reassembled: self.frags_reassembled,
+            heartbeats_received: self.heartbeats_received,
             participants: self.participants.values().cloned().collect(),
             topics: self.topics.values().cloned().collect(),
             last_decoded: self.last_decoded.clone(),
@@ -709,39 +741,93 @@ impl DdsState {
                             }
                         }
                     } else if !payload.is_empty() {
-                        let mapped = self
-                            .writer_map
-                            .get(&(pkt.header.guid_prefix, writer_entity_id))
-                            .cloned();
-                        let topic = inline_topic
-                            .or_else(|| mapped.as_ref().map(|(t, _)| t.clone()))
-                            .unwrap_or_else(|| {
-                                format!("/dds/writer_{}", hex_encode(&writer_entity_id))
-                            });
-                        let type_name = inline_type
-                            .or_else(|| mapped.as_ref().map(|(_, ty)| ty.clone()))
-                            .unwrap_or_else(|| "unknown".to_string());
-
-                        if let Some(decoded) = self.decode_user_cdr(&type_name, &payload) {
-                            let prefix = topic.trim_start_matches('/').replace('/', ".");
-                            let numeric_series = extract_numeric_series(&prefix, &decoded);
-                            self.cdr_decoded += 1;
-                            if let Some(tinfo) = self.topics.get_mut(&topic) {
-                                tinfo.samples_seen += 1;
-                                tinfo.last_seen_ns = cur_ts;
-                            }
-                            self.last_decoded = Some(DdsDecodedSample {
-                                topic,
-                                type_name,
-                                timestamp_ns: cur_ts,
-                                writer_seq: writer_seq_num,
-                                payload: decoded,
-                                numeric_series,
-                            });
-                        }
+                        self.handle_user_sample(
+                            pkt.header.guid_prefix,
+                            &guid_hex,
+                            &pkt.header.vendor_name,
+                            writer_entity_id,
+                            writer_seq_num,
+                            cur_ts,
+                            inline_topic,
+                            inline_type,
+                            &payload,
+                        );
                     }
                 }
+                ParsedRtpsSubmessage::DataFrag(frag) => {
+                    self.frags_received += 1;
+                    if let Ok(Some(sample)) = self
+                        .frag_reassembler
+                        .push_fragment_with_meta(pkt.header.guid_prefix, &frag)
+                    {
+                        self.frags_reassembled += 1;
+                        self.handle_user_sample(
+                            pkt.header.guid_prefix,
+                            &guid_hex,
+                            &pkt.header.vendor_name,
+                            frag.writer_entity_id,
+                            frag.writer_seq_num,
+                            cur_ts,
+                            sample.inline_topic,
+                            sample.inline_type,
+                            &sample.data,
+                        );
+                    }
+                }
+                ParsedRtpsSubmessage::Heartbeat(_hb) => {
+                    self.heartbeats_received += 1;
+                }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_user_sample(
+        &mut self,
+        guid_prefix: [u8; 12],
+        guid_hex: &str,
+        vendor_name: &str,
+        writer_entity_id: [u8; 4],
+        writer_seq_num: i64,
+        cur_ts: u64,
+        inline_topic: Option<String>,
+        inline_type: Option<String>,
+        payload: &[u8],
+    ) {
+        let mapped = self.writer_map.get(&(guid_prefix, writer_entity_id)).cloned();
+        let topic = inline_topic
+            .or_else(|| mapped.as_ref().map(|(t, _)| t.clone()))
+            .unwrap_or_else(|| format!("/dds/writer_{}", hex_encode(&writer_entity_id)));
+        let type_name = inline_type
+            .or_else(|| mapped.as_ref().map(|(_, ty)| ty.clone()))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        if let Some(decoded) = self.decode_user_cdr(&type_name, payload) {
+            let prefix = topic.trim_start_matches('/').replace('/', ".");
+            let numeric_series = extract_numeric_series(&prefix, &decoded);
+            self.cdr_decoded += 1;
+            let writer_guid = format!("{guid_hex}:{}", hex_encode(&writer_entity_id));
+            let tinfo = self
+                .topics
+                .entry(topic.clone())
+                .or_insert_with(|| DdsTopicInfo {
+                    topic: topic.clone(),
+                    type_name: type_name.clone(),
+                    writer_guid,
+                    vendor_name: vendor_name.to_string(),
+                    last_seen_ns: cur_ts,
+                    samples_seen: 0,
+                });
+            tinfo.samples_seen += 1;
+            tinfo.last_seen_ns = cur_ts;
+            self.last_decoded = Some(DdsDecodedSample {
+                topic,
+                type_name,
+                timestamp_ns: cur_ts,
+                writer_seq: writer_seq_num,
+                payload: decoded,
+                numeric_series,
+            });
         }
     }
 
@@ -940,6 +1026,98 @@ impl DdsRtpsService {
         ))
     }
 
+    /// Builds a real >80 KB `sensor_msgs/msg/PointCloud2` CDR payload (5,200 3D points),
+    /// fragments it into 11 OMG RTPS 2.3 `DATA_FRAG (0x16)` UDP datagrams + 1 `HEARTBEAT (0x07)`,
+    /// sends them out-of-order over loopback UDP, reassembles & decodes via `FragReassembler` + `cdr.rs`.
+    pub fn inject_frag_demo(&self) -> Result<DdsDiscoverySnapshot, String> {
+        let (target_addr, prev_reassembled, prev_hb, seq) = {
+            let mut st = self.state.lock().unwrap();
+            if !st.enabled {
+                return Err("DDS RTPS listener is disabled; enable it first".to_string());
+            }
+            let bind = st
+                .bind_addr
+                .ok_or_else(|| "DDS RTPS listener socket is not bound".to_string())?;
+            st.demo_seq = st.demo_seq.wrapping_add(1);
+            let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bind.port());
+            (
+                target,
+                st.frags_reassembled,
+                st.heartbeats_received,
+                st.demo_seq,
+            )
+        };
+
+        let ts = now_ns();
+        let secs = (ts / 1_000_000_000) as i32;
+        let nsec = (ts % 1_000_000_000) as u32;
+        let points: Vec<[f32; 4]> = (0..5200usize)
+            .map(|i| {
+                let a = (i as f32) * 0.015;
+                let r = 3.0 + (i % 40) as f32 * 0.25;
+                [r * a.cos(), r * a.sin(), ((i % 16) as f32) * 0.12 - 0.5, 0.75]
+            })
+            .collect();
+        let cdr_payload = encode_pointcloud2_cdr("lidar_link", secs, nsec, &points);
+
+        let guid_prefix: [u8; 12] = [
+            0x01, 0xFF, 0x52, 0x53, 0x46, 0x52, 0x41, 0x47, 0x00, 0x00, 0x00, 0x02,
+        ];
+        let frag_writer: [u8; 4] = [0x00, 0x00, 0x02, 0x02];
+        let packets = build_data_frag_rtps_packets(
+            guid_prefix,
+            [0x01, 0xFF],
+            ENTITYID_UNKNOWN,
+            frag_writer,
+            seq as i64,
+            Some("/livox/lidar_frag"),
+            Some("sensor_msgs/msg/PointCloud2"),
+            &cdr_payload,
+            8192,
+        );
+
+        let mut hb_pkt = Vec::with_capacity(52);
+        hb_pkt.extend_from_slice(&RTPS_MAGIC);
+        hb_pkt.extend_from_slice(&[2u8, 3u8, 0x01, 0xFF]);
+        hb_pkt.extend_from_slice(&guid_prefix);
+        hb_pkt.extend_from_slice(&build_heartbeat_submessage(
+            ENTITYID_UNKNOWN,
+            frag_writer,
+            1,
+            seq as i64,
+            seq as i32,
+            true,
+        ));
+
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("bind loopback UDP sender: {e}"))?;
+        // Send fragments intentionally out-of-order (odds first, then evens reversed)
+        let mut order: Vec<usize> = (0..packets.len()).filter(|i| i % 2 == 1).collect();
+        let mut evens: Vec<usize> = (0..packets.len()).filter(|i| i % 2 == 0).collect();
+        evens.reverse();
+        order.extend(evens);
+        for idx in order {
+            sender
+                .send_to(&packets[idx], target_addr)
+                .map_err(|e| format!("send DATA_FRAG #{idx} to {target_addr}: {e}"))?;
+        }
+        sender
+            .send_to(&hb_pkt, target_addr)
+            .map_err(|e| format!("send HEARTBEAT to {target_addr}: {e}"))?;
+
+        for _ in 0..100 {
+            let snap = self.status();
+            if snap.frags_reassembled > prev_reassembled && snap.heartbeats_received > prev_hb {
+                return Ok(snap);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        Err(format!(
+            "RTPS listener on {target_addr} did not complete DATA_FRAG reassembly within timeout"
+        ))
+    }
+
     pub fn shutdown(&self) {
         self.stop_listener();
     }
@@ -998,6 +1176,15 @@ mod tests {
             .numeric_series
             .iter()
             .any(|(k, v)| k.ends_with(".accel_z") && (*v - 9.81).abs() < 1e-6));
+
+        let frag_snap = svc.inject_frag_demo().expect("inject fragmented PointCloud2 demo");
+        assert!(frag_snap.frags_received >= 11);
+        assert_eq!(frag_snap.frags_reassembled, 1);
+        assert!(frag_snap.heartbeats_received >= 1);
+        let pc_last = frag_snap.last_decoded.expect("reassembled PointCloud2 sample");
+        assert_eq!(pc_last.topic, "/livox/lidar_frag");
+        assert_eq!(pc_last.type_name, "sensor_msgs/msg/PointCloud2");
+        assert_eq!(pc_last.payload["point_count"], 5200);
 
         svc.shutdown();
     }

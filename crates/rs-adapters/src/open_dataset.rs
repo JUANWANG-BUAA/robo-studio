@@ -1536,6 +1536,13 @@ impl DataSourceAdapter for OpenDatasetAdapter {
         "replay"
     }
 
+    fn stream_stats(&self) -> Option<rs_core::mcap_stream::McapStreamStats> {
+        match &self.inner {
+            InnerMode::Mcap(mc) => mc.stream_stats(),
+            _ => None,
+        }
+    }
+
     fn tick(&mut self, dt_sec: f64) -> Vec<AdapterEvent> {
         match &mut self.inner {
             InnerMode::PointCloud(pc) => {

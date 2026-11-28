@@ -134,6 +134,30 @@ class RoboStudioClient:
             },
         )
 
+    def log_h264_nal(
+        self,
+        annexb_bytes: bytes,
+        *,
+        cam_id: int = 0,
+        width: int = 1920,
+        height: int = 1080,
+        codec: str = "h264",
+    ) -> Dict[str, Any]:
+        """Zero-transcode passthrough of hardware-encoded H.264/H.265 Annex-B NAL units into WebCodecs."""
+        url = (
+            f"{self.base_url}/api/ingest/video"
+            f"?cam_id={int(cam_id)}&width={int(width)}&height={int(height)}&codec={codec}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=annexb_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {"ok": True}
+
     def add_timeline_mark(self, label: str, kind: str = "mark") -> Dict[str, Any]:
         """Drop an annotated marker on the live timeline."""
         return self._request("POST", "/api/timeline/mark", {"label": label, "kind": kind})

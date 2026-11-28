@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { studioStream } from '../sdk/binaryClient'
 import { pluginRegistry } from '../sdk/registry'
 import type {
+  DatasetStreamStats,
   McapFileSummary,
   OpenDatasetSummary,
   Ros1DemoBagResult,
@@ -35,12 +36,17 @@ const openingLocalPath = ref(false)
 const localPathFeedback = ref('')
 const localPathError = ref(false)
 
+// Out-of-Core MCAP Streaming LRU Stats
+const streamStats = ref<DatasetStreamStats | null>(null)
+const loadingStreamStats = ref(false)
+
 // Native ROS 2 DDS / RTPS state
 const ddsStatus = ref<Ros2DdsStatus | null>(null)
 const ddsDomainInput = ref<number>(0)
 const loadingDds = ref(false)
 const configuringDds = ref(false)
 const injectingDds = ref(false)
+const injectingDdsFrag = ref(false)
 const ddsFeedback = ref('')
 const ddsError = ref(false)
 
@@ -168,6 +174,53 @@ async function injectRtpsDemoPacket(): Promise<void> {
   }
 }
 
+async function injectRtpsFragDemoPacket(): Promise<void> {
+  if (injectingDdsFrag.value) return
+  injectingDdsFrag.value = true
+  ddsFeedback.value = ''
+  ddsError.value = false
+  try {
+    const res = await studioStream.injectRos2DdsFragDemo()
+    if (res && res.ok !== false) {
+      await refreshDdsStatus()
+      const totalBytes =
+        typeof res.payload_bytes === 'number'
+          ? ` (${formatBytes(res.payload_bytes)})`
+          : typeof res.reassembled_bytes === 'number'
+            ? ` (${formatBytes(res.reassembled_bytes)})`
+            : ''
+      ddsFeedback.value = `已完成 RTPS DATA_FRAG (>80KB) 大包分片重组测试${totalBytes}`
+    } else {
+      ddsError.value = true
+      ddsFeedback.value =
+        typeof res?.error === 'string'
+          ? res.error
+          : 'RTPS DATA_FRAG 大包分片注入失败（请确认后端已启用 v0.5 接口）'
+    }
+  } finally {
+    injectingDdsFrag.value = false
+  }
+}
+
+async function refreshStreamStats(): Promise<void> {
+  loadingStreamStats.value = true
+  try {
+    streamStats.value = await studioStream.fetchStreamStats()
+  } finally {
+    loadingStreamStats.value = false
+  }
+}
+
+function formatRamBudget(stats: DatasetStreamStats): string {
+  if (typeof stats.ram_budget_mb === 'number' && Number.isFinite(stats.ram_budget_mb)) {
+    return `${stats.ram_budget_mb.toFixed(1)} MB`
+  }
+  if (typeof stats.ram_budget_bytes === 'number' && Number.isFinite(stats.ram_budget_bytes)) {
+    return formatBytes(stats.ram_budget_bytes)
+  }
+  return '—'
+}
+
 function vendorBadgeClass(vendor: string): string {
   const lower = vendor.toLowerCase()
   if (lower.includes('fast')) return 'rs-badge--blue'
@@ -227,7 +280,7 @@ async function handleOpenLocalPath(): Promise<void> {
       return
     }
     localPathFeedback.value = `零拷贝已直开：${res.dataset?.name ?? targetPath}`
-    await refreshDatasets()
+    await Promise.all([refreshDatasets(), refreshStreamStats()])
     if (res.dataset) {
       activeDatasetId.value = res.dataset.id
       feedback.value = `已零拷贝加载 ${res.dataset.name}`
@@ -252,7 +305,8 @@ async function refreshDatasets(): Promise<void> {
 async function refreshMcap(): Promise<void> {
   loadingMcap.value = true
   try {
-    mcapFiles.value = await studioStream.fetchMcapList()
+    const [files] = await Promise.all([studioStream.fetchMcapList(), refreshStreamStats()])
+    mcapFiles.value = files
   } finally {
     loadingMcap.value = false
   }
@@ -273,9 +327,13 @@ async function activateSource(
     if (sourceId === 'open_dataset' && extra?.dataset_id) {
       activeDatasetId.value = extra.dataset_id
       feedback.value = res ? `已加载数据集 ${extra.dataset_id}` : `已请求加载 ${extra.dataset_id}`
+      void refreshStreamStats()
     } else {
       activeDatasetId.value = null
       feedback.value = res ? `已切换至 ${sourceId}` : `已发送切换请求：${sourceId}`
+      if (sourceId === 'mcap_replay') {
+        void refreshStreamStats()
+      }
     }
   } finally {
     switchingId.value = null
@@ -333,7 +391,12 @@ function onDrop(evt: DragEvent): void {
 }
 
 onMounted(() => {
-  void Promise.all([refreshDatasets(), refreshMcap(), refreshDdsStatus(), refreshRos1Status()])
+  void Promise.all([
+    refreshDatasets(),
+    refreshMcap(),
+    refreshDdsStatus(),
+    refreshRos1Status()
+  ])
 })
 </script>
 
@@ -555,6 +618,45 @@ onMounted(() => {
         <p class="card-desc">加载本地录制 `.mcap` 数据包，配合底部时间轴倍速回放与标记跳转。</p>
       </div>
 
+      <!-- Out-of-Core MCAP Disk Streaming Index (LRU Cache) Status Strip -->
+      <div class="stream-lru-strip">
+        <div class="stream-lru-head">
+          <span class="rs-section-label">超大包磁盘流式索引 (LRU Cache)</span>
+          <div class="title-tools">
+            <span
+              class="rs-badge"
+              :class="streamStats?.active ? 'rs-badge--ok' : ''"
+            >
+              {{ streamStats?.active ? 'STREAMING' : 'STANDBY' }}
+            </span>
+            <button
+              type="button"
+              class="rs-btn rs-btn--ghost btn-compact"
+              :disabled="loadingStreamStats"
+              @click="refreshStreamStats"
+            >
+              {{ loadingStreamStats ? '查询中' : '状态' }}
+            </button>
+          </div>
+        </div>
+        <div v-if="streamStats && streamStats.active" class="dds-metrics rs-mono">
+          <span>File: {{ formatBytes(streamStats.file_bytes) }}</span>
+          <span>Chunks: {{ streamStats.total_chunks }}</span>
+          <span class="rs-badge rs-badge--blue">
+            LRU {{ streamStats.cached_chunks }}/{{ streamStats.max_cached_chunks }}
+          </span>
+          <span class="rs-badge rs-badge--ok">
+            Hit/Miss {{ streamStats.cache_hits }}/{{ streamStats.cache_misses }}
+          </span>
+          <span class="rs-badge">
+            RAM {{ formatRamBudget(streamStats) }}
+          </span>
+        </div>
+        <div v-else class="stream-lru-idle">
+          未处于大体积 MCAP 磁盘流式回放模式（加载 .mcap 后自动展示 LRU 分块缓存命中率与内存预算）。
+        </div>
+      </div>
+
       <div v-if="mcapFiles.length === 0" class="mcap-empty">
         暂无可用 .mcap 文件（点击刷新向后端请求 /api/mcap/list）。
       </div>
@@ -646,12 +748,26 @@ onMounted(() => {
         >
           {{ injectingDds ? '注入中...' : '注入真实 RTPS 测试包' }}
         </button>
+        <button
+          type="button"
+          class="rs-btn btn-compact"
+          :disabled="injectingDdsFrag"
+          @click="injectRtpsFragDemoPacket"
+        >
+          {{ injectingDdsFrag ? '重组测试中...' : '测试大包分片 (DATA_FRAG >80KB)' }}
+        </button>
       </div>
 
       <div class="dds-metrics rs-mono">
         <span>Bind: {{ ddsStatus?.bind_addr ?? '239.255.0.1:7400' }}</span>
         <span>RTPS 包: {{ ddsStatus?.packets_received ?? 0 }}</span>
         <span>已解包: {{ ddsStatus?.decoded_count ?? 0 }}</span>
+        <span class="rs-badge rs-badge--blue" title="RTPS DATA_FRAG 大包分片重组计数">
+          分片重组: {{ ddsStatus?.frags_reassembled ?? 0 }}
+        </span>
+        <span class="rs-badge" title="RTPS HEARTBEAT 子消息计数">
+          HB: {{ ddsStatus?.heartbeats_received ?? 0 }}
+        </span>
       </div>
 
       <div v-if="ddsStatus && ddsStatus.participants.length > 0" class="dds-list-block">
@@ -1209,14 +1325,38 @@ onMounted(() => {
 
 .dds-metrics {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 4px 6px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--line);
   background: var(--panel);
   font-size: 10px;
   color: var(--text-soft);
+}
+
+.stream-lru-strip {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.stream-lru-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.stream-lru-idle {
+  font-size: 10px;
+  color: var(--text-faint);
+  line-height: 1.35;
 }
 
 .dds-list-block {

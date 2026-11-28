@@ -233,6 +233,8 @@ export interface CompressedVideoFrame {
   camId: number
   /** 0 = jpeg/mjpeg, 1 = h264_annexb, 2 = png/bmp */
   codec: 0 | 1 | 2
+  /** True for IDR / keyframe (bit 7 == 0), false for P-frame delta (bit 7 == 1) */
+  isKeyframe: boolean
   rawKb: number
   width: number
   height: number
@@ -346,7 +348,22 @@ export interface Ros2DdsStatus {
   topics: Ros2DdsTopic[]
   decoded_count: number
   packets_received: number
+  frags_reassembled?: number
+  heartbeats_received?: number
   error?: string
+}
+
+export interface DatasetStreamStats {
+  active: boolean
+  path?: string
+  file_bytes: number
+  total_chunks: number
+  cached_chunks: number
+  max_cached_chunks: number
+  cache_hits: number
+  cache_misses: number
+  ram_budget_bytes?: number
+  ram_budget_mb?: number
 }
 
 export interface Ros2CdrDecodeRequest {

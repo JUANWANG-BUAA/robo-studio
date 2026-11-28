@@ -17,6 +17,7 @@ use rs_core::mcap_reader::{
     decode_foxglove_pointcloud_json, decode_foxglove_raw_image_json, read_kitti_lidar_bin,
     read_ppm_p6, McapMessage, McapRecording,
 };
+use rs_core::mcap_stream::{McapStreamReader, McapStreamStats, DEFAULT_MAX_CACHED_CHUNKS};
 use rs_core::slam::{PoseGraph, PoseGraphEdge, PoseGraphNode, PoseGraphStats};
 use rs_core::tf::{euler_zyx_deg_to_quat, quat_to_euler_zyx, TransformSe3};
 use rs_core::voxel::VoxelHashMap;
@@ -29,6 +30,7 @@ use crate::traits::{AdapterEvent, DataSourceAdapter, TimelineCommand};
 
 pub struct McapReplayAdapter {
     rec: McapRecording,
+    stream_reader: Option<McapStreamReader>,
     voxel_map: VoxelHashMap,
     playing: bool,
     speed: f64,
@@ -68,8 +70,11 @@ pub struct McapReplayAdapter {
 
 impl McapReplayAdapter {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, String> {
-        let rec = McapRecording::from_file(path)?;
-        Ok(Self::from_recording(rec))
+        let p = path.as_ref();
+        let rec = McapRecording::from_file(p)?;
+        let mut adapter = Self::from_recording(rec);
+        adapter.stream_reader = McapStreamReader::open(p, DEFAULT_MAX_CACHED_CHUNKS).ok();
+        Ok(adapter)
     }
 
     pub fn from_recording(rec: McapRecording) -> Self {
@@ -94,6 +99,7 @@ impl McapReplayAdapter {
         let start_ns = rec.start_ns;
         Self {
             rec,
+            stream_reader: None,
             voxel_map: VoxelHashMap::new(0.12),
             playing: true,
             speed: 1.0,
@@ -133,6 +139,18 @@ impl McapReplayAdapter {
         &self.rec
     }
 
+    pub fn stream_stats(&self) -> Option<McapStreamStats> {
+        self.stream_reader.as_ref().map(McapStreamReader::stats)
+    }
+
+    fn sync_stream_chunk(&mut self, ts_ns: u64) {
+        if let Some(sr) = self.stream_reader.as_mut() {
+            if let Some(idx) = sr.chunk_index_for_time(ts_ns) {
+                let _ = sr.load_chunk(idx);
+            }
+        }
+    }
+
     fn reset_state(&mut self) {
         self.voxel_map.clear();
         self.odom_x = 0.0;
@@ -165,6 +183,7 @@ impl McapReplayAdapter {
         let clamped = target_ns.clamp(self.rec.start_ns, self.rec.end_ns);
         self.reset_state();
         self.cursor_ns = clamped;
+        self.sync_stream_chunk(clamped);
 
         let end_idx = self.rec.seek(clamped.saturating_add(1));
         let mut last_scan: Option<(u64, Vec<[f32; 4]>)> = None;
@@ -724,6 +743,7 @@ impl DataSourceAdapter for McapReplayAdapter {
             });
         }
         if processed > 0 {
+            self.sync_stream_chunk(self.cursor_ns);
             events.push(AdapterEvent::TfBatch {
                 timestamp_ns: self.cursor_ns,
                 payload: self.current_tf_batch(),
@@ -888,6 +908,10 @@ impl DataSourceAdapter for McapReplayAdapter {
 
     fn current_mcap_recording(&self) -> Option<&McapRecording> {
         Some(&self.rec)
+    }
+
+    fn stream_stats(&self) -> Option<McapStreamStats> {
+        McapReplayAdapter::stream_stats(self)
     }
 
     fn last_parse_info(&self) -> Option<Value> {
