@@ -892,9 +892,10 @@ onBeforeUnmount(() => {
 
 .vp-overlay-stack {
   position: absolute;
-  bottom: 50px;
+  top: 8px;
+  left: 8px;
   right: 8px;
-  z-index: 10;
+  z-index: 12;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
