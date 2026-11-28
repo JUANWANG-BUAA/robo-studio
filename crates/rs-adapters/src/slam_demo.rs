@@ -18,7 +18,7 @@ use rs_core::tf::euler_zyx_deg_to_quat;
 use rs_core::voxel::VoxelHashMap;
 use rs_core::wire::{
     default_entities, StudioMetrics, TelemetryTimelinePayload, TfBatchPayload, TfTransformWire,
-    TimelineMark,
+    TimelineMark, VlaActionStep, VlaVlmOverlayPayload, VlmBbox3D, VlmDetection2D,
 };
 
 use crate::traits::{AdapterEvent, DataSourceAdapter, TimelineCommand};
@@ -71,6 +71,8 @@ pub struct SlamDemoAdapter {
     scan_count: u64,
     cam_count: u64,
     tf_count: u64,
+    vla_count: u64,
+    vla_prompt: String,
     extrinsics: ExtrinsicsConfig,
 }
 
@@ -102,6 +104,9 @@ impl SlamDemoAdapter {
             scan_count: 0,
             cam_count: 0,
             tf_count: 0,
+            vla_count: 0,
+            vla_prompt: "Navigate courtyard under skybridge and inspect parked shuttle bay"
+                .to_string(),
             extrinsics: ExtrinsicsConfig::default(),
         }
     }
@@ -469,6 +474,162 @@ impl SlamDemoAdapter {
         rgb
     }
 
+    /// Builds live VLA/VLM semantic 3D bounding boxes, exact camera-projected 2D detections,
+    /// and a 16-step future trajectory action chunk along the campus figure-8 path.
+    fn build_vla_vlm_overlay(&self, sample_idx: usize) -> VlaVlmOverlayPayload {
+        let sample = self.trajectory[sample_idx];
+        let fx = self.extrinsics.fx as f32;
+        let fy = self.extrinsics.fy as f32;
+        let cx = self.extrinsics.cx as f32;
+        let cy = self.extrinsics.cy as f32;
+
+        let yaw = sample.yaw_rad as f32;
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let cam_wx = sample.est_pos[0] as f32 + cos_y * (self.extrinsics.tx as f32)
+            - sin_y * (self.extrinsics.ty as f32);
+        let cam_wy = sample.est_pos[1] as f32 + sin_y * (self.extrinsics.tx as f32)
+            + cos_y * (self.extrinsics.ty as f32);
+        let cam_wz = sample.est_pos[2] as f32 + LIDAR_HEIGHT_M + (self.extrinsics.tz as f32);
+
+        let bboxes_3d = vec![
+            VlmBbox3D {
+                id: 1,
+                label: "autonomous_shuttle_sw".to_string(),
+                confidence: 0.96,
+                center: [-10.5, -13.6, 1.12],
+                size: [3.8, 1.7, 1.8],
+                yaw_rad: 0.0,
+            },
+            VlmBbox3D {
+                id: 2,
+                label: "autonomous_shuttle_ne".to_string(),
+                confidence: 0.94,
+                center: [4.5, 13.6, 1.12],
+                size: [3.8, 1.7, 1.8],
+                yaw_rad: 0.0,
+            },
+            VlmBbox3D {
+                id: 3,
+                label: "skybridge_overpass".to_string(),
+                confidence: 0.92,
+                center: [0.0, 0.0, 5.7],
+                size: [34.0, 4.3, 2.2],
+                yaw_rad: 0.0,
+            },
+            VlmBbox3D {
+                id: 4,
+                label: "east_courtyard_plinth".to_string(),
+                confidence: 0.91,
+                center: [8.2, 0.0, 1.6],
+                size: [4.0, 4.0, 3.2],
+                yaw_rad: 0.0,
+            },
+            VlmBbox3D {
+                id: 5,
+                label: "north_research_tower".to_string(),
+                confidence: 0.89,
+                center: [0.0, 22.25, 5.3],
+                size: [44.0, 8.5, 10.6],
+                yaw_rad: 0.0,
+            },
+        ];
+
+        // Project each 3D bbox's 8 corners into the exact 320x240 pinhole camera frame
+        let mut detections_2d = Vec::new();
+        for b in &bboxes_3d {
+            let hx = b.size[0] * 0.5;
+            let hy = b.size[1] * 0.5;
+            let hz = b.size[2] * 0.5;
+            let mut min_u = f32::INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_u = f32::NEG_INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut front_corners = 0usize;
+
+            for &sx in &[-1.0f32, 1.0] {
+                for &sy in &[-1.0f32, 1.0] {
+                    for &sz in &[-1.0f32, 1.0] {
+                        let wx = b.center[0] + sx * hx;
+                        let wy = b.center[1] + sy * hy;
+                        let wz = b.center[2] + sz * hz;
+                        let dx = wx - cam_wx;
+                        let dy = wy - cam_wy;
+                        let dz = wz - cam_wz;
+                        // World -> ROS camera frame -> optical (x_right, y_down, z_fwd)
+                        let rx = cos_y * dx + sin_y * dy;
+                        let ry = -sin_y * dx + cos_y * dy;
+                        let rz = dz;
+                        if rx > 0.5 {
+                            front_corners += 1;
+                            let u = fx * (-ry / rx) + cx;
+                            let v = fy * (-rz / rx) + cy;
+                            min_u = min_u.min(u);
+                            min_v = min_v.min(v);
+                            max_u = max_u.max(u);
+                            max_v = max_v.max(v);
+                        }
+                    }
+                }
+            }
+            if front_corners >= 2 {
+                let x1 = (min_u / CAM_W as f32).clamp(0.0, 1.0);
+                let y1 = (min_v / CAM_H as f32).clamp(0.0, 1.0);
+                let x2 = (max_u / CAM_W as f32).clamp(0.0, 1.0);
+                let y2 = (max_v / CAM_H as f32).clamp(0.0, 1.0);
+                if x2 - x1 > 0.025 && y2 - y1 > 0.025 {
+                    detections_2d.push(VlmDetection2D {
+                        id: b.id,
+                        label: b.label.clone(),
+                        confidence: b.confidence,
+                        bbox_norm: [x1, y1, x2, y2],
+                    });
+                }
+            }
+        }
+
+        // 16-step VLA action chunk along future figure-8 trajectory (4 samples = 0.2s/step -> 3.2s horizon)
+        let mut action_chunk = Vec::with_capacity(16);
+        let step_stride = 4usize;
+        for step in 0..16u32 {
+            let idx = (sample_idx + (step as usize + 1) * step_stride) % POSE_SAMPLES;
+            let prev_idx = (idx + POSE_SAMPLES - 1) % POSE_SAMPLES;
+            let cur = self.trajectory[idx];
+            let prev = self.trajectory[prev_idx];
+            let mut dyaw = cur.yaw_rad - prev.yaw_rad;
+            while dyaw > PI {
+                dyaw -= 2.0 * PI;
+            }
+            while dyaw < -PI {
+                dyaw += 2.0 * PI;
+            }
+            let yaw_rate = (dyaw / 0.05) as f32;
+            action_chunk.push(VlaActionStep {
+                step,
+                x: cur.est_pos[0] as f32,
+                y: cur.est_pos[1] as f32,
+                z: cur.est_pos[2] as f32,
+                yaw_rad: cur.yaw_rad as f32,
+                vx: cur.speed_mps as f32,
+                yaw_rate,
+                gripper: if cur.degeneracy > 0.35 { 0.25 } else { 0.85 },
+            });
+        }
+
+        let phase = sample.ts_ns as f64 * 1e-9;
+        let vlm_latency_ms = 34.5 + 6.2 * (phase * 0.7).sin() as f32;
+        let vla_latency_ms = 14.2 + 3.1 * (phase * 1.1).cos() as f32;
+
+        VlaVlmOverlayPayload {
+            prompt: self.vla_prompt.clone(),
+            policy_name: "RoboVLA-7B-FlowMatch".to_string(),
+            vlm_latency_ms,
+            vla_latency_ms,
+            detections_2d,
+            bboxes_3d,
+            action_chunk,
+        }
+    }
+
     fn build_snapshot_events(&mut self, include_map_chunk: bool) -> Vec<AdapterEvent> {
         let mut events = Vec::new();
         let sample_idx = self.sample_idx_for_cursor();
@@ -530,6 +691,13 @@ impl SlamDemoAdapter {
                 height: CAM_H as u32,
                 frame_seq: self.cam_seq,
                 rgb24,
+            });
+
+            // Live VLA/VLM overlay (~10Hz = every ~100ms, always on tick 1 or seek)
+            self.vla_count += 1;
+            events.push(AdapterEvent::VlaVlmOverlay {
+                timestamp_ns: sample.ts_ns,
+                payload: self.build_vla_vlm_overlay(sample_idx),
             });
         }
 
@@ -658,6 +826,7 @@ impl DataSourceAdapter for SlamDemoAdapter {
                 "/camera/rgb" => e.count = self.cam_count,
                 "/slam/pose_graph" => e.count = pg.nodes.len() as u64,
                 "/tf" => e.count = self.tf_count,
+                "/vla/plan_and_semantics" => e.count = self.vla_count,
                 _ => {}
             }
         }
@@ -674,6 +843,16 @@ impl DataSourceAdapter for SlamDemoAdapter {
             metrics,
             entities,
         }
+    }
+
+    fn set_vla_prompt(&mut self, prompt: &str) -> Option<AdapterEvent> {
+        self.vla_prompt = prompt.to_string();
+        let idx = self.sample_idx_for_cursor();
+        self.vla_count += 1;
+        Some(AdapterEvent::VlaVlmOverlay {
+            timestamp_ns: self.trajectory[idx].ts_ns,
+            payload: self.build_vla_vlm_overlay(idx),
+        })
     }
 }
 

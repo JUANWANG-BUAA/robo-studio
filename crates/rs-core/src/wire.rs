@@ -2,7 +2,7 @@
 //!
 //! 20-byte base header on every binary frame:
 //! - `[0..4]`: `b"RSB1"`
-//! - `[4]`: `msg_type: u8` (`0x01..=0x06`)
+//! - `[4]`: `msg_type: u8` (`0x01..=0x07`)
 //! - `[5..8]`: reserved `[0, 0, 0]`
 //! - `[8..16]`: `timestamp_ns: u64` (LE)
 //! - `[16..20]`: `seq: u32` (LE)
@@ -20,8 +20,53 @@ pub const MSG_TF_BATCH: u8 = 0x03;
 pub const MSG_POSE_GRAPH: u8 = 0x04;
 pub const MSG_CAMERA_RGB24: u8 = 0x05;
 pub const MSG_TELEMETRY_TIMELINE: u8 = 0x06;
+pub const MSG_VLA_VLM_OVERLAY: u8 = 0x07;
 
 pub const VOXEL_FLAG_RESET_MAP: u8 = 0x01;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct VlmDetection2D {
+    pub id: u32,
+    pub label: String,
+    pub confidence: f32,
+    /// Normalized [x1, y1, x2, y2] in 0.0..=1.0
+    pub bbox_norm: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct VlmBbox3D {
+    pub id: u32,
+    pub label: String,
+    pub confidence: f32,
+    /// Center [x, y, z] in ROS world meters
+    pub center: [f32; 3],
+    /// Size [lx, ly, lz] in meters
+    pub size: [f32; 3],
+    pub yaw_rad: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct VlaActionStep {
+    pub step: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub yaw_rad: f32,
+    pub vx: f32,
+    pub yaw_rate: f32,
+    pub gripper: f32, // 0.0 closed .. 1.0 open
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct VlaVlmOverlayPayload {
+    pub prompt: String,
+    pub policy_name: String,
+    pub vlm_latency_ms: f32,
+    pub vla_latency_ms: f32,
+    pub detections_2d: Vec<VlmDetection2D>,
+    pub bboxes_3d: Vec<VlmBbox3D>,
+    pub action_chunk: Vec<VlaActionStep>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TfTransformWire {
@@ -164,6 +209,12 @@ pub fn default_entities() -> Vec<EntitySummary> {
             rate_hz: 20.0,
             count: 0,
         },
+        EntitySummary {
+            path: "/vla/plan_and_semantics".to_string(),
+            kind: "VlaOverlay".to_string(),
+            rate_hz: 10.0,
+            count: 0,
+        },
     ]
 }
 
@@ -204,6 +255,11 @@ pub enum RsbMessage {
         timestamp_ns: u64,
         seq: u32,
         payload: TelemetryTimelinePayload,
+    },
+    VlaVlmOverlay {
+        timestamp_ns: u64,
+        seq: u32,
+        payload: VlaVlmOverlayPayload,
     },
 }
 
@@ -330,6 +386,31 @@ pub fn encode_telemetry_timeline(
     out
 }
 
+/// Encodes `0x07 VlaVlmOverlay`.
+pub fn encode_vla_vlm_overlay(
+    timestamp_ns: u64,
+    seq: u32,
+    payload: &VlaVlmOverlayPayload,
+) -> Vec<u8> {
+    let json = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let mut out = Vec::with_capacity(RSB1_BASE_HEADER_LEN + json.len());
+    write_base_header(&mut out, MSG_VLA_VLM_OVERLAY, timestamp_ns, seq);
+    out.extend_from_slice(&json);
+    out
+}
+
+/// Decodes a `0x07 VlaVlmOverlay` binary frame directly into `(timestamp_ns, seq, payload)`.
+pub fn decode_vla_vlm_overlay(bytes: &[u8]) -> Result<(u64, u32, VlaVlmOverlayPayload), String> {
+    match decode_rsb1(bytes)? {
+        RsbMessage::VlaVlmOverlay {
+            timestamp_ns,
+            seq,
+            payload,
+        } => Ok((timestamp_ns, seq, payload)),
+        other => Err(format!("expected VlaVlmOverlay (0x07), got {other:?}")),
+    }
+}
+
 /// Decodes any `RSB1` binary frame into [`RsbMessage`].
 pub fn decode_rsb1(bytes: &[u8]) -> Result<RsbMessage, String> {
     if bytes.len() < RSB1_BASE_HEADER_LEN {
@@ -430,6 +511,15 @@ pub fn decode_rsb1(bytes: &[u8]) -> Result<RsbMessage, String> {
             let payload: TelemetryTimelinePayload = serde_json::from_slice(&bytes[20..])
                 .map_err(|e| format!("invalid TelemetryAndTimeline JSON: {e}"))?;
             Ok(RsbMessage::TelemetryAndTimeline {
+                timestamp_ns,
+                seq,
+                payload,
+            })
+        }
+        MSG_VLA_VLM_OVERLAY => {
+            let payload: VlaVlmOverlayPayload = serde_json::from_slice(&bytes[20..])
+                .map_err(|e| format!("invalid VlaVlmOverlay JSON: {e}"))?;
+            Ok(RsbMessage::VlaVlmOverlay {
                 timestamp_ns,
                 seq,
                 payload,
@@ -601,5 +691,43 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+
+        // 0x07 VlaVlmOverlay
+        let vla = VlaVlmOverlayPayload {
+            prompt: "Inspect shuttle bay".to_string(),
+            policy_name: "RoboVLA-7B".to_string(),
+            vlm_latency_ms: 31.5,
+            vla_latency_ms: 14.2,
+            detections_2d: vec![VlmDetection2D {
+                id: 1,
+                label: "autonomous_shuttle".to_string(),
+                confidence: 0.94,
+                bbox_norm: [0.2, 0.3, 0.5, 0.7],
+            }],
+            bboxes_3d: vec![VlmBbox3D {
+                id: 1,
+                label: "autonomous_shuttle".to_string(),
+                confidence: 0.94,
+                center: [4.5, 13.6, 1.1],
+                size: [3.8, 1.7, 1.8],
+                yaw_rad: 0.0,
+            }],
+            action_chunk: vec![VlaActionStep {
+                step: 0,
+                x: 1.0,
+                y: 2.0,
+                z: 0.0,
+                yaw_rad: 0.25,
+                vx: 1.5,
+                yaw_rate: 0.1,
+                gripper: 1.0,
+            }],
+        };
+        let raw_vla = encode_vla_vlm_overlay(1234, 14, &vla);
+        assert_eq!(raw_vla[4], 0x07);
+        let (ts, seq, decoded_vla) = decode_vla_vlm_overlay(&raw_vla).expect("decode vla");
+        assert_eq!(ts, 1234);
+        assert_eq!(seq, 14);
+        assert_eq!(decoded_vla, vla);
     }
 }

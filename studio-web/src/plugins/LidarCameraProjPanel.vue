@@ -5,11 +5,14 @@ import type { CameraRgbFrame, ExtrinsicsConfig, LiveScanFrame } from '../sdk/typ
 
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const drawerOpen = ref(true)
+const showVlmBoxes = ref(true)
 const overlayOpacity = ref(0.88)
 const pointRadius = ref(1.8)
 const lockFocal = ref(true)
 const projectedCount = ref(0)
 const statusText = ref('')
+
+const vlmDetCount = computed(() => studioStream.latestVla.value?.detections_2d.length ?? 0)
 
 let statusTimer: number | null = null
 let rafHandle: number | null = null
@@ -168,100 +171,145 @@ function drawFrame(cam: CameraRgbFrame | null, scan: LiveScanFrame | null): void
   ctx.restore()
 
   // 2. Project live LiDAR scan points via exact 6-DoF T_cam_lidar + pinhole intrinsics
-  if (!scan || scan.pointCount === 0 || overlayOpacity.value <= 0.01) {
-    projectedCount.value = 0
-    return
-  }
+  if (scan && scan.pointCount > 0 && overlayOpacity.value > 0.01) {
+    const deg2rad = Math.PI / 180
+    const rx = ext.roll_deg * deg2rad
+    const ry = ext.pitch_deg * deg2rad
+    const rz = ext.yaw_deg * deg2rad
 
-  const deg2rad = Math.PI / 180
-  const rx = ext.roll_deg * deg2rad
-  const ry = ext.pitch_deg * deg2rad
-  const rz = ext.yaw_deg * deg2rad
+    const cr = Math.cos(rx)
+    const sr = Math.sin(rx)
+    const cp = Math.cos(ry)
+    const sp = Math.sin(ry)
+    const cy = Math.cos(rz)
+    const sy = Math.sin(rz)
 
-  const cr = Math.cos(rx)
-  const sr = Math.sin(rx)
-  const cp = Math.cos(ry)
-  const sp = Math.sin(ry)
-  const cy = Math.cos(rz)
-  const sy = Math.sin(rz)
+    // R = Rz(yaw) * Ry(pitch) * Rx(roll)
+    const r00 = cy * cp
+    const r01 = cy * sp * sr - sy * cr
+    const r02 = cy * sp * cr + sy * sr
+    const r10 = sy * cp
+    const r11 = sy * sp * sr + cy * cr
+    const r12 = sy * sp * cr - cy * sr
+    const r20 = -sp
+    const r21 = cp * sr
+    const r22 = cp * cr
 
-  // R = Rz(yaw) * Ry(pitch) * Rx(roll)
-  const r00 = cy * cp
-  const r01 = cy * sp * sr - sy * cr
-  const r02 = cy * sp * cr + sy * sr
-  const r10 = sy * cp
-  const r11 = sy * sp * sr + cy * cr
-  const r12 = sy * sp * cr - cy * sr
-  const r20 = -sp
-  const r21 = cp * sr
-  const r22 = cp * cr
+    const { tx, ty, tz, fx, fy, cx, cy: pcy } = ext
+    const xyzi = scan.xyzi
+    const n = Math.min(scan.pointCount, Math.floor(xyzi.length / 4))
 
-  const { tx, ty, tz, fx, fy, cx, cy: pcy } = ext
-  const xyzi = scan.xyzi
-  const n = Math.min(scan.pointCount, Math.floor(xyzi.length / 4))
+    // If frameMode === 0 (world frame), transform back into base_link using telemetry odom
+    const useWorldInverse = scan.frameMode === 0
+    const metrics = studioStream.latestTelemetry.value?.metrics
+    const odomX = metrics?.odom_x ?? 0
+    const odomY = metrics?.odom_y ?? 0
+    const odomZ = metrics?.odom_z ?? 0
+    const odomYaw = (metrics?.yaw_deg ?? 0) * deg2rad
+    const cosNegYaw = Math.cos(-odomYaw)
+    const sinNegYaw = Math.sin(-odomYaw)
 
-  // If frameMode === 0 (world frame), transform back into base_link using telemetry odom
-  const useWorldInverse = scan.frameMode === 0
-  const metrics = studioStream.latestTelemetry.value?.metrics
-  const odomX = metrics?.odom_x ?? 0
-  const odomY = metrics?.odom_y ?? 0
-  const odomZ = metrics?.odom_z ?? 0
-  const odomYaw = (metrics?.yaw_deg ?? 0) * deg2rad
-  const cosNegYaw = Math.cos(-odomYaw)
-  const sinNegYaw = Math.sin(-odomYaw)
+    const alpha = Math.max(0, Math.min(1, overlayOpacity.value))
+    const rad = Math.max(1, pointRadius.value)
+    let visiblePts = 0
 
-  const alpha = Math.max(0, Math.min(1, overlayOpacity.value))
-  const rad = Math.max(1, pointRadius.value)
-  let visiblePts = 0
+    ctx.save()
+    ctx.globalAlpha = alpha
 
-  ctx.save()
-  ctx.globalAlpha = alpha
+    for (let i = 0; i < n; i += 1) {
+      const base = i * 4
+      let lx = xyzi[base]
+      let ly = xyzi[base + 1]
+      let lz = xyzi[base + 2]
 
-  for (let i = 0; i < n; i += 1) {
-    const base = i * 4
-    let lx = xyzi[base]
-    let ly = xyzi[base + 1]
-    let lz = xyzi[base + 2]
+      if (useWorldInverse) {
+        const dx = lx - odomX
+        const dy = ly - odomY
+        lx = cosNegYaw * dx - sinNegYaw * dy
+        ly = sinNegYaw * dx + cosNegYaw * dy
+        lz = lz - odomZ
+      }
 
-    if (useWorldInverse) {
-      const dx = lx - odomX
-      const dy = ly - odomY
-      lx = cosNegYaw * dx - sinNegYaw * dy
-      ly = sinNegYaw * dx + cosNegYaw * dy
-      lz = lz - odomZ
+      const xRot = r00 * lx + r01 * ly + r02 * lz + tx
+      const yRot = r10 * lx + r11 * ly + r12 * lz + ty
+      const zRot = r20 * lx + r21 * ly + r22 * lz + tz
+
+      // ROS sensor frame (+X fwd, +Y left, +Z up) -> optical camera frame (+Z fwd, +X right, +Y down)
+      const xCam = -yRot
+      const yCam = -zRot
+      const zCam = xRot
+
+      if (zCam <= 0.3) continue
+
+      const u = fx * (xCam / zCam) + cx
+      const v = fy * (yCam / zCam) + pcy
+
+      if (u < 0 || u >= width || v < 0 || v >= height) continue
+
+      const [crg, cgg, cbg] = depthColorRgb(zCam)
+      ctx.fillStyle = `rgb(${crg},${cgg},${cbg})`
+      ctx.fillRect(u - rad * 0.5, v - rad * 0.5, rad, rad)
+      visiblePts += 1
     }
 
-    const xRot = r00 * lx + r01 * ly + r02 * lz + tx
-    const yRot = r10 * lx + r11 * ly + r12 * lz + ty
-    const zRot = r20 * lx + r21 * ly + r22 * lz + tz
-
-    // ROS sensor frame (+X fwd, +Y left, +Z up) -> optical camera frame (+Z fwd, +X right, +Y down)
-    const xCam = -yRot
-    const yCam = -zRot
-    const zCam = xRot
-
-    if (zCam <= 0.3) continue
-
-    const u = fx * (xCam / zCam) + cx
-    const v = fy * (yCam / zCam) + pcy
-
-    if (u < 0 || u >= width || v < 0 || v >= height) continue
-
-    const [crg, cgg, cbg] = depthColorRgb(zCam)
-    ctx.fillStyle = `rgb(${crg},${cgg},${cbg})`
-    ctx.fillRect(u - rad * 0.5, v - rad * 0.5, rad, rad)
-    visiblePts += 1
+    ctx.restore()
+    projectedCount.value = visiblePts
+  } else {
+    projectedCount.value = 0
   }
 
-  ctx.restore()
-  projectedCount.value = visiblePts
+  // 3. Draw VLM 2D semantic bounding boxes + pill tags
+  const vla = studioStream.latestVla.value
+  if (showVlmBoxes.value && vla && vla.detections_2d.length > 0) {
+    ctx.save()
+    ctx.font = '10px "JetBrains Mono", Menlo, Consolas, monospace'
+    ctx.textBaseline = 'top'
+    for (const det of vla.detections_2d) {
+      const [nx0, ny0, nx1, ny1] = det.bbox_norm
+      const x = Math.max(1, Math.min(width - 2, Math.min(nx0, nx1) * width))
+      const y = Math.max(1, Math.min(height - 2, Math.min(ny0, ny1) * height))
+      const w = Math.max(6, Math.min(width - x - 1, Math.abs(nx1 - nx0) * width))
+      const h = Math.max(6, Math.min(height - y - 1, Math.abs(ny1 - ny0) * height))
+
+      const lower = det.label.toLowerCase()
+      const stroke =
+        lower.includes('car') || lower.includes('shuttle') || det.label.includes('车')
+          ? '#c9a75f'
+          : lower.includes('pillar') || lower.includes('bridge') || det.label.includes('柱') || det.label.includes('桥')
+            ? '#7fb08e'
+            : '#8aa0d8'
+
+      ctx.fillStyle = `${stroke}18`
+      ctx.fillRect(x, y, w, h)
+      ctx.strokeStyle = stroke
+      ctx.lineWidth = 1.5
+      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1)
+
+      // Pill tag: label + confidence%
+      const tagText = `${det.label} ${Math.round(det.confidence * 100)}%`
+      const textW = Math.ceil(ctx.measureText(tagText).width)
+      const pillW = Math.min(width - 4, textW + 10)
+      const pillH = 14
+      const pillX = Math.max(2, Math.min(width - pillW - 2, x))
+      const pillY = y >= pillH + 2 ? y - pillH - 1 : Math.min(height - pillH - 2, y + 2)
+
+      ctx.fillStyle = '#161d24'
+      ctx.fillRect(pillX, pillY, pillW, pillH)
+      ctx.fillStyle = stroke
+      ctx.fillRect(pillX, pillY, 2.5, pillH)
+      ctx.fillStyle = '#e8e8e8'
+      ctx.fillText(tagText, pillX + 5, pillY + 2)
+    }
+    ctx.restore()
+  }
 }
 
 let unsubCam: (() => void) | null = null
 let unsubScan: (() => void) | null = null
+let unsubVla: (() => void) | null = null
 
 watch(
-  [() => studioStream.extrinsics.value, overlayOpacity, pointRadius],
+  [() => studioStream.extrinsics.value, overlayOpacity, pointRadius, showVlmBoxes],
   () => {
     scheduleDraw()
   },
@@ -271,12 +319,14 @@ watch(
 onMounted(() => {
   unsubCam = studioStream.on('cameraFrame', () => scheduleDraw())
   unsubScan = studioStream.on('liveScan', () => scheduleDraw())
+  unsubVla = studioStream.on('vlaOverlay', () => scheduleDraw())
   scheduleDraw()
 })
 
 onBeforeUnmount(() => {
   unsubCam?.()
   unsubScan?.()
+  unsubVla?.()
   if (rafHandle !== null) window.cancelAnimationFrame(rafHandle)
   if (statusTimer !== null) window.clearTimeout(statusTimer)
 })
@@ -292,6 +342,15 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="proj-toolbar-right">
+        <button
+          type="button"
+          class="rs-btn"
+          :class="{ 'rs-btn--ok': showVlmBoxes }"
+          title="切换 VLM 2D 语义检测框叠加"
+          @click="showVlmBoxes = !showVlmBoxes"
+        >
+          VLM 框{{ vlmDetCount > 0 ? ` (${vlmDetCount})` : '' }}
+        </button>
         <label class="opacity-control">
           <span>叠加</span>
           <input

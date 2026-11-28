@@ -76,12 +76,14 @@ const maximizedLeafId = ref<string | null>(null)
 const paletteOpen = ref(false)
 const theme = ref<'dark' | 'light'>(loadInitialTheme())
 const toastMsg = ref('')
+const importInputRef = ref<HTMLInputElement | null>(null)
 
 let toastTimer: number | null = null
 
 const activeSourceLabel = computed(() => {
   const id = studioStream.latestTelemetry.value?.source_id ?? 'slam_demo'
   if (id === 'slam_demo') return 'SLAM 演示'
+  if (id === 'open_dataset') return '开源数据集'
   if (id === 'foxglove_simplecar') return 'SimpleCar 实车'
   if (id === 'mcap_replay') return 'MCAP 回放'
   return id
@@ -140,6 +142,46 @@ function selectPreset(presetId: string): void {
 function resetLayout(): void {
   selectPreset(activePresetId.value)
   showToast('已重置当前工作区布局')
+}
+
+function triggerImportLayout(): void {
+  importInputRef.value?.click()
+}
+
+async function handleImportLayoutChange(evt: Event): Promise<void> {
+  const input = evt.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+
+  try {
+    const raw = await file.text()
+    const parsed = JSON.parse(raw) as Partial<StoredLayoutState> | DockNode
+    const candidate =
+      parsed && typeof parsed === 'object' && 'layout' in parsed
+        ? (parsed as Partial<StoredLayoutState>).layout
+        : parsed
+
+    if (!isValidDockNode(candidate)) {
+      showToast('布局 JSON 格式无效（未通过 DockNode 校验）')
+      return
+    }
+
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'presetId' in parsed &&
+      typeof parsed.presetId === 'string'
+    ) {
+      activePresetId.value = parsed.presetId
+    }
+    rootLayout.value = cloneDockNode(candidate)
+    maximizedLeafId.value = null
+    persistLayout()
+    showToast(`已导入自定义布局：${file.name}`)
+  } catch {
+    showToast('导入失败：JSON 解析异常')
+  }
 }
 
 async function exportLayout(): Promise<void> {
@@ -269,6 +311,16 @@ onBeforeUnmount(() => {
       <div class="topbar-right">
         <span v-if="toastMsg" class="topbar-toast">{{ toastMsg }}</span>
 
+        <input
+          ref="importInputRef"
+          type="file"
+          class="hidden-file-input"
+          accept=".json,application/json"
+          @change="handleImportLayoutChange"
+        />
+        <button type="button" class="rs-btn rs-btn--ghost" title="导入自定义布局 JSON" @click="triggerImportLayout">
+          导入
+        </button>
         <button type="button" class="rs-btn rs-btn--ghost" title="导出当前布局 JSON" @click="exportLayout">
           导出
         </button>
@@ -351,11 +403,11 @@ onBeforeUnmount(() => {
 .studio-topbar {
   height: 38px;
   min-height: 38px;
-  padding: 0 10px;
+  padding: 0 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   user-select: none;
@@ -364,14 +416,14 @@ onBeforeUnmount(() => {
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   flex: 1;
 }
 
 .brand-wordmark {
   font-family: var(--serif);
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--text);
@@ -382,7 +434,7 @@ onBeforeUnmount(() => {
 .preset-nav {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   padding: 2px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
@@ -393,7 +445,7 @@ onBeforeUnmount(() => {
 
 .preset-pill {
   height: 22px;
-  padding: 0 7px;
+  padding: 0 6px;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -419,8 +471,12 @@ onBeforeUnmount(() => {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.hidden-file-input {
+  display: none;
 }
 
 .topbar-toast {

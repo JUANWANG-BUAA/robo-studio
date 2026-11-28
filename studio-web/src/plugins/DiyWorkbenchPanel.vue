@@ -1,0 +1,1384 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import * as THREE from 'three'
+import { studioStream } from '../sdk/binaryClient'
+import { pluginRegistry } from '../sdk/registry'
+import { rosToThreePos } from '../renderer/coords'
+import type {
+  LiveScanFrame,
+  PoseGraphPayload,
+  SceneLayerContext,
+  SceneLayerPlugin,
+  TelemetryTimelinePayload
+} from '../sdk/types'
+
+type WorkbenchTab = 'diy' | 'vla'
+type TemplateId = 'fence' | 'pointcloud-audit' | 'slam-watchdog'
+
+interface FenceConfig {
+  minX: number
+  maxX: number
+  minY: number
+  maxY: number
+  height: number
+  color?: string
+  label?: string
+}
+
+interface DiyEvalResult {
+  level?: 'info' | 'warn' | 'error'
+  msg: string
+}
+
+interface TemplateDef {
+  id: TemplateId
+  name: string
+  badge: string
+  hint: string
+  runLabel: string
+  code: string
+}
+
+const TEMPLATES: ReadonlyArray<TemplateDef> = [
+  {
+    id: 'fence',
+    name: '自定义 3D 安全围栏图层',
+    badge: '3D LAYER',
+    hint: '编辑 ROS 坐标系围栏范围，点击热加载即可实时在 3D 视口挂载/更新围栏图层。',
+    runLabel: '热加载到 3D 视口',
+    code: JSON.stringify(
+      {
+        minX: -6.0,
+        maxX: 14.0,
+        minY: -5.0,
+        maxY: 5.0,
+        height: 2.4,
+        color: '#c9a75f',
+        label: '安全电子围栏'
+      },
+      null,
+      2
+    )
+  },
+  {
+    id: 'pointcloud-audit',
+    name: '点云质量实时审计器',
+    badge: 'SCAN HOOK',
+    hint: '对每帧实时激光扫描执行 JS 审计函数，统计有效率、NaN、Z 轴分布与 3m 内近距障碍物。',
+    runLabel: '运行审计脚本',
+    code: `// (ctx) => { level?: 'info' | 'warn' | 'error', msg: string } | null
+(ctx) => {
+  const { pointCount, validRatio, nanCount, minZ, maxZ, meanZ, nearCount } = ctx;
+  const level = nanCount > 0 || nearCount > 45 ? 'warn' : 'info';
+  return {
+    level,
+    msg: \`pts=\${pointCount} valid=\${(validRatio * 100).toFixed(1)}% nan=\${nanCount} Z=[\${minZ.toFixed(2)}, \${maxZ.toFixed(2)}] meanZ=\${meanZ.toFixed(2)}m near(<3m)=\${nearCount}\`
+  };
+}`
+  },
+  {
+    id: 'slam-watchdog',
+    name: 'SLAM ATE / 退化度哨兵',
+    badge: 'WATCHDOG',
+    hint: '监控 ATE 误差与几何退化度，超过设定阈值立即在控制台与诊断报告中记录告警。',
+    runLabel: '启动实时哨兵',
+    code: `// (ctx) => { level?: 'info' | 'warn' | 'error', msg: string } | null
+(ctx) => {
+  const ATE_LIMIT_M = 0.12;
+  const DEG_LIMIT = 0.45;
+  if (ctx.ate_rmse_m > ATE_LIMIT_M || ctx.degeneracy > DEG_LIMIT) {
+    return {
+      level: 'warn',
+      msg: \`越界告警: ATE=\${(ctx.ate_rmse_m * 100).toFixed(1)}cm (上限 \${(ATE_LIMIT_M * 100).toFixed(0)}cm), 退化度=\${ctx.degeneracy.toFixed(2)}\`
+    };
+  }
+  return {
+    level: 'info',
+    msg: \`状态正常: ATE=\${(ctx.ate_rmse_m * 100).toFixed(1)}cm, RPE=\${(ctx.rpe_rmse_m * 100).toFixed(1)}cm, 退化度=\${ctx.degeneracy.toFixed(2)}, 回环=\${ctx.loop_closures}\`
+  };
+}`
+  }
+]
+
+const VLA_PRESET_PROMPTS: ReadonlyArray<string> = [
+  '绕过广场柱廊并靠近绿色穿梭车',
+  '沿天桥下方走廊低速巡检',
+  '定位前方车辆并保持 4m 安全距离'
+]
+
+const activeTab = ref<WorkbenchTab>('diy')
+const selectedTemplateId = ref<TemplateId>('fence')
+const editorBuffers = ref<Record<TemplateId, string>>({
+  fence: TEMPLATES[0].code,
+  'pointcloud-audit': TEMPLATES[1].code,
+  'slam-watchdog': TEMPLATES[2].code
+})
+const activeScripts = ref<Record<TemplateId, boolean>>({
+  fence: false,
+  'pointcloud-audit': false,
+  'slam-watchdog': false
+})
+const diyStatus = ref('')
+
+// VLA / VLM Tab state
+const promptInput = ref('绕过广场柱廊并靠近绿色穿梭车')
+const promptDispatching = ref(false)
+const promptStatus = ref('')
+
+let unsubScan: (() => void) | null = null
+let unsubTelemetry: (() => void) | null = null
+let unsubPoseGraph: (() => void) | null = null
+let lastScanAuditMs = 0
+let lastWatchdogMs = 0
+let statusTimer: number | null = null
+
+const currentTemplate = computed<TemplateDef>(
+  () => TEMPLATES.find((t) => t.id === selectedTemplateId.value) ?? TEMPLATES[0]
+)
+
+const currentCode = computed({
+  get: () => editorBuffers.value[selectedTemplateId.value],
+  set: (val: string) => {
+    editorBuffers.value[selectedTemplateId.value] = val
+  }
+})
+
+const vla = computed(() => studioStream.latestVla.value)
+
+const latestPromptFromStream = computed(() => vla.value?.prompt || promptInput.value)
+
+watch(
+  () => vla.value?.prompt,
+  (next) => {
+    if (next && !promptDispatching.value && promptInput.value === '') {
+      promptInput.value = next
+    }
+  }
+)
+
+function setDiyStatus(msg: string): void {
+  diyStatus.value = msg
+  if (statusTimer !== null) window.clearTimeout(statusTimer)
+  statusTimer = window.setTimeout(() => {
+    diyStatus.value = ''
+    statusTimer = null
+  }, 2600)
+}
+
+function createSafetyFenceLayer(cfg: FenceConfig): SceneLayerPlugin {
+  const minX = Number.isFinite(cfg.minX) ? cfg.minX : -6
+  const maxX = Number.isFinite(cfg.maxX) ? cfg.maxX : 14
+  const minY = Number.isFinite(cfg.minY) ? cfg.minY : -5
+  const maxY = Number.isFinite(cfg.maxY) ? cfg.maxY : 5
+  const height = Math.max(0.2, Number.isFinite(cfg.height) ? cfg.height : 2.4)
+  const hexColor = typeof cfg.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(cfg.color) ? cfg.color : '#c9a75f'
+  const label = typeof cfg.label === 'string' && cfg.label.trim() ? cfg.label.trim() : 'DIY 3D 安全围栏'
+
+  const x0 = Math.min(minX, maxX)
+  const x1 = Math.max(minX, maxX)
+  const y0 = Math.min(minY, maxY)
+  const y1 = Math.max(minY, maxY)
+
+  const group = new THREE.Group()
+  group.name = 'diy-safety-fence'
+
+  // Build ROS corners mapped to Three.js coordinates
+  const c00b = rosToThreePos(x0, y0, 0.02)
+  const c10b = rosToThreePos(x1, y0, 0.02)
+  const c11b = rosToThreePos(x1, y1, 0.02)
+  const c01b = rosToThreePos(x0, y1, 0.02)
+  const c00t = rosToThreePos(x0, y0, height)
+  const c10t = rosToThreePos(x1, y0, height)
+  const c11t = rosToThreePos(x1, y1, height)
+  const c01t = rosToThreePos(x0, y1, height)
+
+  const midH = height * 0.5
+  const c00m = rosToThreePos(x0, y0, midH)
+  const c10m = rosToThreePos(x1, y0, midH)
+  const c11m = rosToThreePos(x1, y1, midH)
+  const c01m = rosToThreePos(x0, y1, midH)
+
+  const segPoints: THREE.Vector3[] = [
+    // Bottom perimeter
+    c00b, c10b, c10b, c11b, c11b, c01b, c01b, c00b,
+    // Mid rail
+    c00m, c10m, c10m, c11m, c11m, c01m, c01m, c00m,
+    // Top perimeter
+    c00t, c10t, c10t, c11t, c11t, c01t, c01t, c00t,
+    // Vertical edges
+    c00b, c00t, c10b, c10t, c11b, c11t, c01b, c01t
+  ]
+
+  const lineGeo = new THREE.BufferGeometry().setFromPoints(segPoints)
+  const lineMat = new THREE.LineBasicMaterial({
+    color: new THREE.Color(hexColor),
+    transparent: true,
+    opacity: 0.94
+  })
+  const wireLines = new THREE.LineSegments(lineGeo, lineMat)
+  group.add(wireLines)
+
+  // Corner posts
+  const postGeo = new THREE.CylinderGeometry(0.06, 0.06, height, 8)
+  const postMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(hexColor),
+    roughness: 0.5,
+    metalness: 0.15
+  })
+  const corners = [
+    [x0, y0],
+    [x1, y0],
+    [x1, y1],
+    [x0, y1]
+  ]
+  for (const [cx, cy] of corners) {
+    const post = new THREE.Mesh(postGeo, postMat)
+    rosToThreePos(cx, cy, height * 0.5, post.position)
+    group.add(post)
+  }
+
+  // Translucent perimeter skirt box
+  const spanX = Math.max(0.2, x1 - x0)
+  const spanY = Math.max(0.2, y1 - y0)
+  const skirtGeo = new THREE.BoxGeometry(spanX, height, spanY)
+  const skirtMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(hexColor),
+    transparent: true,
+    opacity: 0.07,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  })
+  const skirtMesh = new THREE.Mesh(skirtGeo, skirtMat)
+  rosToThreePos((x0 + x1) * 0.5, (y0 + y1) * 0.5, height * 0.5, skirtMesh.position)
+  group.add(skirtMesh)
+
+  let mountedCtx: SceneLayerContext | null = null
+  let visible = true
+
+  return {
+    id: 'diy-safety-fence',
+    name: label,
+    entityPath: '/diy/safety_fence',
+    description: `DIY 热加载围栏 X:[${x0.toFixed(1)},${x1.toFixed(1)}] Y:[${y0.toFixed(1)},${y1.toFixed(1)}] H:${height.toFixed(1)}m`,
+    defaultVisible: true,
+    mount(ctx: SceneLayerContext) {
+      mountedCtx = ctx
+      group.visible = visible
+      ctx.scene.add(group)
+      ctx.requestRender()
+    },
+    setVisible(v: boolean) {
+      visible = v
+      group.visible = v
+      mountedCtx?.requestRender()
+    },
+    isVisible() {
+      return visible
+    },
+    dispose() {
+      if (mountedCtx) {
+        mountedCtx.scene.remove(group)
+        mountedCtx = null
+      }
+      lineGeo.dispose()
+      lineMat.dispose()
+      postGeo.dispose()
+      postMat.dispose()
+      skirtGeo.dispose()
+      skirtMat.dispose()
+    }
+  }
+}
+
+function compileUserEvaluator<T>(source: string): (ctx: T) => DiyEvalResult | string | null | undefined {
+  const trimmed = source.trim()
+  const fn = new Function(`"use strict"; return (${trimmed});`)()
+  if (typeof fn !== 'function') {
+    throw new Error('脚本必须返回一个函数，例如 (ctx) => ({ level: "info", msg: "..." })')
+  }
+  return fn as (ctx: T) => DiyEvalResult | string | null | undefined
+}
+
+function evaluateScanFrame(
+  scan: LiveScanFrame,
+  evaluator: (ctx: Record<string, number>) => DiyEvalResult | string | null | undefined
+): void {
+  const xyzi = scan.xyzi
+  const total = Math.min(scan.pointCount, Math.floor(xyzi.length / 4))
+  let valid = 0
+  let nanCount = 0
+  let minZ = Infinity
+  let maxZ = -Infinity
+  let sumZ = 0
+  let nearCount = 0
+
+  for (let i = 0; i < total; i += 1) {
+    const base = i * 4
+    const x = xyzi[base]
+    const y = xyzi[base + 1]
+    const z = xyzi[base + 2]
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      nanCount += 1
+      continue
+    }
+    valid += 1
+    if (z < minZ) minZ = z
+    if (z > maxZ) maxZ = z
+    sumZ += z
+    if (x * x + y * y + z * z < 9.0) {
+      nearCount += 1
+    }
+  }
+
+  const ctx = {
+    pointCount: total,
+    validCount: valid,
+    validRatio: total > 0 ? valid / total : 0,
+    nanCount,
+    minZ: valid > 0 ? minZ : 0,
+    maxZ: valid > 0 ? maxZ : 0,
+    meanZ: valid > 0 ? sumZ / valid : 0,
+    nearCount
+  }
+
+  try {
+    const res = evaluator(ctx)
+    if (!res) return
+    if (typeof res === 'string') {
+      studioStream.pushDiyAlert('info', 'ScanAudit', res)
+    } else if (typeof res.msg === 'string') {
+      studioStream.pushDiyAlert(res.level ?? 'info', 'ScanAudit', res.msg)
+    }
+  } catch (err) {
+    studioStream.pushDiyAlert(
+      'error',
+      'ScanAudit',
+      `执行异常: ${err instanceof Error ? err.message : String(err)}`
+    )
+    stopTemplate('pointcloud-audit')
+  }
+}
+
+function evaluateWatchdog(
+  evaluator: (ctx: Record<string, number>) => DiyEvalResult | string | null | undefined,
+  telemetry: TelemetryTimelinePayload | null,
+  pg: PoseGraphPayload | null
+): void {
+  const m = telemetry?.metrics
+  const s = pg?.stats
+  const ctx = {
+    ate_rmse_m: s?.ate_rmse_m ?? m?.ate_rmse_m ?? 0,
+    ate_max_m: s?.ate_max_m ?? 0,
+    rpe_rmse_m: s?.rpe_rmse_m ?? m?.rpe_rmse_m ?? 0,
+    degeneracy: s?.degeneracy ?? m?.degeneracy ?? 0,
+    loop_closures: s?.loop_closures ?? 0,
+    map_voxels: m?.map_voxels ?? s?.map_points ?? 0,
+    scan_hz: m?.scan_hz ?? 0
+  }
+
+  try {
+    const res = evaluator(ctx)
+    if (!res) return
+    if (typeof res === 'string') {
+      studioStream.pushDiyAlert('info', 'SlamGuard', res)
+    } else if (typeof res.msg === 'string') {
+      studioStream.pushDiyAlert(res.level ?? 'info', 'SlamGuard', res.msg)
+    }
+  } catch (err) {
+    studioStream.pushDiyAlert(
+      'error',
+      'SlamGuard',
+      `执行异常: ${err instanceof Error ? err.message : String(err)}`
+    )
+    stopTemplate('slam-watchdog')
+  }
+}
+
+function runCurrentTemplate(): void {
+  const id = selectedTemplateId.value
+  const src = editorBuffers.value[id]
+
+  if (id === 'fence') {
+    try {
+      const parsed = new Function(`"use strict"; return (${src.trim()});`)() as FenceConfig
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('配置必须为 JSON 对象')
+      }
+      const layer = createSafetyFenceLayer(parsed)
+      pluginRegistry.defineSceneLayerPlugin(layer)
+      pluginRegistry.setLayerVisible(layer.id, true)
+      activeScripts.value.fence = true
+      studioStream.pushDiyAlert('info', 'DIY-Fence', `已热加载 3D 图层: ${layer.description}`)
+      setDiyStatus('3D 安全围栏已热加载到视口')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      studioStream.pushDiyAlert('error', 'DIY-Fence', `解析失败: ${msg}`)
+      setDiyStatus(`配置错误: ${msg}`)
+    }
+    return
+  }
+
+  if (id === 'pointcloud-audit') {
+    stopTemplate('pointcloud-audit')
+    try {
+      const evaluator = compileUserEvaluator<Record<string, number>>(src)
+      lastScanAuditMs = 0
+      unsubScan = studioStream.on('liveScan', (scan) => {
+        const now = performance.now()
+        if (now - lastScanAuditMs < 600) return
+        lastScanAuditMs = now
+        evaluateScanFrame(scan, evaluator)
+      })
+      activeScripts.value['pointcloud-audit'] = true
+      studioStream.pushDiyAlert('info', 'ScanAudit', '点云质量实时审计器已启动 (~1.6 Hz 采样)')
+      if (studioStream.latestScan.value) {
+        evaluateScanFrame(studioStream.latestScan.value, evaluator)
+      }
+      setDiyStatus('点云审计脚本运行中')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      studioStream.pushDiyAlert('error', 'ScanAudit', `编译失败: ${msg}`)
+      setDiyStatus(`脚本错误: ${msg}`)
+    }
+    return
+  }
+
+  if (id === 'slam-watchdog') {
+    stopTemplate('slam-watchdog')
+    try {
+      const evaluator = compileUserEvaluator<Record<string, number>>(src)
+      lastWatchdogMs = 0
+      const trigger = () => {
+        const now = performance.now()
+        if (now - lastWatchdogMs < 750) return
+        lastWatchdogMs = now
+        evaluateWatchdog(evaluator, studioStream.latestTelemetry.value, studioStream.latestPoseGraph.value)
+      }
+      unsubTelemetry = studioStream.on('telemetry', trigger)
+      unsubPoseGraph = studioStream.on('poseGraph', trigger)
+      activeScripts.value['slam-watchdog'] = true
+      studioStream.pushDiyAlert('info', 'SlamGuard', 'SLAM ATE / 退化度哨兵已上线')
+      evaluateWatchdog(evaluator, studioStream.latestTelemetry.value, studioStream.latestPoseGraph.value)
+      setDiyStatus('SLAM 哨兵运行中')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      studioStream.pushDiyAlert('error', 'SlamGuard', `编译失败: ${msg}`)
+      setDiyStatus(`脚本错误: ${msg}`)
+    }
+  }
+}
+
+function stopTemplate(id: TemplateId): void {
+  if (id === 'fence') {
+    pluginRegistry.removeSceneLayerPlugin('diy-safety-fence')
+    if (activeScripts.value.fence) {
+      studioStream.pushDiyAlert('info', 'DIY-Fence', '已卸载 3D 安全围栏图层')
+    }
+    activeScripts.value.fence = false
+    setDiyStatus('已卸载 3D 围栏图层')
+    return
+  }
+  if (id === 'pointcloud-audit') {
+    unsubScan?.()
+    unsubScan = null
+    if (activeScripts.value['pointcloud-audit']) {
+      studioStream.pushDiyAlert('info', 'ScanAudit', '点云审计脚本已停止')
+    }
+    activeScripts.value['pointcloud-audit'] = false
+    setDiyStatus('点云审计已停止')
+    return
+  }
+  if (id === 'slam-watchdog') {
+    unsubTelemetry?.()
+    unsubTelemetry = null
+    unsubPoseGraph?.()
+    unsubPoseGraph = null
+    if (activeScripts.value['slam-watchdog']) {
+      studioStream.pushDiyAlert('info', 'SlamGuard', 'SLAM 哨兵已停止')
+    }
+    activeScripts.value['slam-watchdog'] = false
+    setDiyStatus('SLAM 哨兵已停止')
+  }
+}
+
+function exportTsPluginTemplate(): void {
+  const templateCode = `import * as THREE from 'three'
+import type { SceneLayerContext, SceneLayerPlugin } from '@/sdk/types'
+import { pluginRegistry } from '@/sdk/registry'
+import { rosToThreePos } from '@/renderer/coords'
+
+// 1. Register a custom 3D SceneLayerPlugin (hot-mounted by StudioSceneEngine)
+export function registerCustomSceneLayer(): void {
+  const group = new THREE.Group()
+  const geo = new THREE.BoxGeometry(4, 2, 4)
+  const edges = new THREE.EdgesGeometry(geo)
+  const mat = new THREE.LineBasicMaterial({ color: '#c9a75f' })
+  const wire = new THREE.LineSegments(edges, mat)
+  rosToThreePos(4, 0, 1, wire.position)
+  group.add(wire)
+
+  let ctxRef: SceneLayerContext | null = null
+  let visible = true
+
+  const layer: SceneLayerPlugin = {
+    id: 'custom-user-layer',
+    name: '自定义 3D 图层插件',
+    entityPath: '/diy/custom_layer',
+    description: '用户自定义 3D 场景图层模板',
+    defaultVisible: true,
+    mount(ctx) {
+      ctxRef = ctx
+      group.visible = visible
+      ctx.scene.add(group)
+    },
+    setVisible(v) {
+      visible = v
+      group.visible = v
+      ctxRef?.requestRender()
+    },
+    isVisible: () => visible,
+    dispose() {
+      ctxRef?.scene.remove(group)
+      geo.dispose()
+      edges.dispose()
+      mat.dispose()
+    }
+  }
+
+  pluginRegistry.defineSceneLayerPlugin(layer)
+}
+
+// 2. Register a custom PanelPlugin (available in DockLayout & CommandPalette)
+// import MyPanel from './MyPanel.vue'
+// pluginRegistry.definePanelPlugin({
+//   id: 'custom-user-panel',
+//   title: '自定义扩展面板',
+//   defaultTitle: '自定义面板',
+//   category: 'Developer',
+//   description: '通过 RoboStudio SDK 注册的自定义可视化面板',
+//   icon: 'EXT',
+//   component: MyPanel
+// })
+`
+
+  const blob = new Blob([templateCode], { type: 'text/typescript;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'robostudio-custom-plugin.ts'
+  a.click()
+  URL.revokeObjectURL(url)
+  void navigator.clipboard?.writeText(templateCode).catch(() => {})
+  studioStream.pushDiyAlert('info', 'SDK-Export', '已导出 robostudio-custom-plugin.ts 插件模板')
+  setDiyStatus('已导出 .ts 插件模板')
+}
+
+async function dispatchVlaPrompt(text?: string): Promise<void> {
+  const target = (text ?? promptInput.value).trim()
+  if (!target) return
+  promptInput.value = target
+  promptDispatching.value = true
+  promptStatus.value = ''
+  try {
+    const res = await studioStream.setVlaPrompt(target)
+    promptStatus.value = res ? '指令已下发至 VLA 策略引擎' : '已发送指令（等待后端响应）'
+    studioStream.pushDiyAlert('info', 'VLA-Prompt', `下发自然语言任务: "${target}"`)
+  } finally {
+    promptDispatching.value = false
+  }
+}
+
+// SVG Action-Chunk Horizon Chart computation
+const SVG_W = 320
+const SVG_H = 104
+const PAD_L = 28
+const PAD_R = 10
+const PAD_T = 10
+const PAD_B = 18
+
+const actionChart = computed(() => {
+  const steps = vla.value?.action_chunk ?? []
+  const plotW = SVG_W - PAD_L - PAD_R
+  const plotH = SVG_H - PAD_T - PAD_B
+  const midY = PAD_T + plotH * 0.5
+
+  if (steps.length === 0) {
+    return {
+      hasData: false,
+      vxPath: '',
+      yawPath: '',
+      vxRange: 2.0,
+      yawRange: 1.0,
+      midY,
+      plotW,
+      plotH,
+      steps: [] as Array<{ step: number; vx: number; yaw_rate: number; gripper: number }>
+    }
+  }
+
+  let maxAbsVx = 1.5
+  let maxAbsYaw = 0.8
+  for (const s of steps) {
+    maxAbsVx = Math.max(maxAbsVx, Math.abs(s.vx))
+    maxAbsYaw = Math.max(maxAbsYaw, Math.abs(s.yaw_rate))
+  }
+
+  const vxPts: string[] = []
+  const yawPts: string[] = []
+  const denom = Math.max(1, steps.length - 1)
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const s = steps[i]
+    const x = PAD_L + (i / denom) * plotW
+    const yVx = midY - (s.vx / maxAbsVx) * (plotH * 0.44)
+    const yYaw = midY - (s.yaw_rate / maxAbsYaw) * (plotH * 0.44)
+    vxPts.push(`${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${yVx.toFixed(1)}`)
+    yawPts.push(`${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${yYaw.toFixed(1)}`)
+  }
+
+  return {
+    hasData: true,
+    vxPath: vxPts.join(' '),
+    yawPath: yawPts.join(' '),
+    vxRange: maxAbsVx,
+    yawRange: maxAbsYaw,
+    midY,
+    plotW,
+    plotH,
+    steps
+  }
+})
+
+const latestActionStep = computed(() => {
+  const steps = vla.value?.action_chunk
+  return steps && steps.length > 0 ? steps[0] : null
+})
+
+const avgGripper = computed(() => {
+  const steps = vla.value?.action_chunk
+  if (!steps || steps.length === 0) return 0
+  const sum = steps.reduce((acc, s) => acc + s.gripper, 0)
+  return sum / steps.length
+})
+
+const recentAlerts = computed(() => [...studioStream.diyAlerts.value].reverse())
+
+onBeforeUnmount(() => {
+  unsubScan?.()
+  unsubTelemetry?.()
+  unsubPoseGraph?.()
+  if (statusTimer !== null) window.clearTimeout(statusTimer)
+})
+</script>
+
+<template>
+  <div class="diy-panel">
+    <!-- Top 2-Tab Bar -->
+    <div class="diy-tabs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        class="diy-tab"
+        :class="{ 'is-active': activeTab === 'diy' }"
+        :aria-selected="activeTab === 'diy'"
+        @click="activeTab = 'diy'"
+      >
+        DIY 热加载工坊
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="diy-tab"
+        :class="{ 'is-active': activeTab === 'vla' }"
+        :aria-selected="activeTab === 'vla'"
+        @click="activeTab = 'vla'"
+      >
+        VLA / VLM 具身台
+        <span v-if="vla && vla.bboxes_3d.length > 0" class="tab-count rs-mono">
+          {{ vla.bboxes_3d.length }}
+        </span>
+      </button>
+    </div>
+
+    <!-- TAB 1: DIY Hot-Reload Workbench -->
+    <div v-if="activeTab === 'diy'" class="diy-body">
+      <div class="tpl-bar">
+        <button
+          v-for="tpl in TEMPLATES"
+          :key="tpl.id"
+          type="button"
+          class="tpl-btn"
+          :class="{
+            'is-selected': selectedTemplateId === tpl.id,
+            'is-running': activeScripts[tpl.id]
+          }"
+          @click="selectedTemplateId = tpl.id"
+        >
+          <span class="tpl-dot" :class="{ 'is-on': activeScripts[tpl.id] }" />
+          <span>{{ tpl.name }}</span>
+        </button>
+      </div>
+
+      <div class="tpl-hint-row">
+        <span class="rs-badge rs-badge--blue">{{ currentTemplate.badge }}</span>
+        <span class="tpl-hint">{{ currentTemplate.hint }}</span>
+      </div>
+
+      <textarea
+        v-model="currentCode"
+        class="diy-editor rs-mono"
+        spellcheck="false"
+        aria-label="DIY 插件脚本与配置编辑器"
+      />
+
+      <div class="diy-actions">
+        <button type="button" class="rs-btn rs-btn--primary" @click="runCurrentTemplate">
+          {{ currentTemplate.runLabel }}
+        </button>
+        <button
+          type="button"
+          class="rs-btn rs-btn--danger"
+          :disabled="!activeScripts[selectedTemplateId]"
+          @click="stopTemplate(selectedTemplateId)"
+        >
+          停止
+        </button>
+        <button type="button" class="rs-btn" @click="exportTsPluginTemplate">
+          导出 .ts 插件模板
+        </button>
+        <span v-if="diyStatus" class="diy-status">{{ diyStatus }}</span>
+      </div>
+
+      <!-- Compact Live DIY Console -->
+      <div class="diy-console">
+        <div class="console-head">
+          <span class="rs-section-label">DIY 实时输出控制台</span>
+          <div class="console-tools">
+            <span class="rs-mono console-count">{{ studioStream.diyAlerts.value.length }} 条</span>
+            <button
+              type="button"
+              class="rs-btn rs-btn--ghost console-clear"
+              @click="studioStream.clearDiyAlerts()"
+            >
+              清空
+            </button>
+          </div>
+        </div>
+        <div class="console-log rs-mono">
+          <div v-if="recentAlerts.length === 0" class="console-empty">
+            选择模板后点击「{{ currentTemplate.runLabel }}」，实时输出将显示在此处。
+          </div>
+          <div
+            v-for="(item, idx) in recentAlerts"
+            :key="`${item.ts}-${idx}`"
+            class="log-line"
+            :class="`is-${item.level}`"
+          >
+            <span class="log-ts">{{ item.ts }}</span>
+            <span class="log-src">[{{ item.source }}]</span>
+            <span class="log-msg">{{ item.msg }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: VLA / VLM Embodied Console -->
+    <div v-else class="vla-body">
+      <!-- Natural Language Prompt Control -->
+      <section class="vla-section">
+        <div class="section-head">
+          <span class="rs-section-label">自然语言任务指令 (VLA Prompt)</span>
+          <span v-if="promptStatus" class="vla-feedback">{{ promptStatus }}</span>
+        </div>
+
+        <form class="prompt-form" @submit.prevent="dispatchVlaPrompt()">
+          <input
+            v-model="promptInput"
+            type="text"
+            class="rs-input prompt-input"
+            placeholder="输入自然语言导航或操作目标..."
+          />
+          <button
+            type="submit"
+            class="rs-btn rs-btn--primary"
+            :disabled="promptDispatching"
+          >
+            {{ promptDispatching ? '下发中...' : '下发指令' }}
+          </button>
+        </form>
+
+        <div class="preset-prompts">
+          <button
+            v-for="p in VLA_PRESET_PROMPTS"
+            :key="p"
+            type="button"
+            class="preset-chip"
+            :class="{ 'is-active': latestPromptFromStream === p }"
+            @click="dispatchVlaPrompt(p)"
+          >
+            {{ p }}
+          </button>
+        </div>
+
+        <!-- Inference Latency & Policy Badges -->
+        <div class="vla-metrics-row">
+          <span class="rs-badge rs-badge--blue">
+            Policy: {{ vla?.policy_name ?? '等待 0x07 流' }}
+          </span>
+          <span class="rs-badge rs-badge--ok">
+            VLM {{ (vla?.vlm_latency_ms ?? 0).toFixed(1) }} ms
+          </span>
+          <span class="rs-badge rs-badge--warn">
+            VLA {{ (vla?.vla_latency_ms ?? 0).toFixed(1) }} ms
+          </span>
+          <span class="rs-badge">
+            Horizon {{ vla?.action_chunk.length ?? 0 }} 步
+          </span>
+        </div>
+      </section>
+
+      <!-- 16-Step VLA Action-Chunk Horizon SVG Plot -->
+      <section class="vla-section">
+        <div class="section-head">
+          <span class="rs-section-label">16 步动作块未来视界 (Action Chunk)</span>
+          <div class="chart-legend rs-mono">
+            <span class="leg-vx">
+              vx {{ latestActionStep ? latestActionStep.vx.toFixed(2) : '0.00' }} m/s
+            </span>
+            <span class="leg-yaw">
+              ω {{ latestActionStep ? latestActionStep.yaw_rate.toFixed(2) : '0.00' }} rad/s
+            </span>
+          </div>
+        </div>
+
+        <div class="chart-box">
+          <svg :viewBox="`0 0 ${SVG_W} ${SVG_H}`" class="action-svg" preserveAspectRatio="none">
+            <!-- Gridlines -->
+            <line
+              :x1="PAD_L"
+              :y1="PAD_T"
+              :x2="SVG_W - PAD_R"
+              :y2="PAD_T"
+              class="svg-grid"
+            />
+            <line
+              :x1="PAD_L"
+              :y1="actionChart.midY"
+              :x2="SVG_W - PAD_R"
+              :y2="actionChart.midY"
+              class="svg-zero"
+            />
+            <line
+              :x1="PAD_L"
+              :y1="SVG_H - PAD_B"
+              :x2="SVG_W - PAD_R"
+              :y2="SVG_H - PAD_B"
+              class="svg-grid"
+            />
+
+            <!-- Axis Labels -->
+            <text x="2" :y="PAD_T + 7" class="svg-label">+{{ actionChart.vxRange.toFixed(1) }}</text>
+            <text x="2" :y="actionChart.midY + 3" class="svg-label">0.0</text>
+            <text x="2" :y="SVG_H - PAD_B" class="svg-label">-{{ actionChart.vxRange.toFixed(1) }}</text>
+            <text :x="PAD_L" :y="SVG_H - 4" class="svg-label">t+1</text>
+            <text :x="SVG_W - PAD_R - 24" :y="SVG_H - 4" class="svg-label">
+              t+{{ Math.max(16, actionChart.steps.length) }}
+            </text>
+
+            <!-- Curves -->
+            <path v-if="actionChart.hasData" :d="actionChart.vxPath" class="svg-curve-vx" />
+            <path v-if="actionChart.hasData" :d="actionChart.yawPath" class="svg-curve-yaw" />
+          </svg>
+        </div>
+
+        <!-- Gripper Openness Strip -->
+        <div class="gripper-row">
+          <span class="gripper-label">夹爪开合度</span>
+          <div class="gripper-bar-track">
+            <div
+              class="gripper-bar-fill"
+              :style="{ width: `${Math.round(Math.max(0, Math.min(1, avgGripper)) * 100)}%` }"
+            />
+          </div>
+          <span class="rs-mono gripper-val">{{ Math.round(avgGripper * 100) }}%</span>
+        </div>
+      </section>
+
+      <!-- VLM 3D Grounding Table -->
+      <section class="vla-section vla-table-sec">
+        <div class="section-head">
+          <span class="rs-section-label">VLM 3D 语义目标定位表</span>
+          <span class="rs-badge">{{ vla?.bboxes_3d.length ?? 0 }} 个目标</span>
+        </div>
+
+        <div v-if="!vla || vla.bboxes_3d.length === 0" class="table-empty">
+          等待后端 RSB1 0x07 语义帧（当前 0 个 3D 目标）。
+        </div>
+        <div v-else class="grounding-table-wrap">
+          <table class="grounding-table rs-mono">
+            <thead>
+              <tr>
+                <th>类别</th>
+                <th>置信度</th>
+                <th>3D 中心 (x, y, z) m</th>
+                <th>航向</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="box in vla.bboxes_3d" :key="box.id">
+                <td class="td-label">{{ box.label }}</td>
+                <td class="td-conf">{{ Math.round(box.confidence * 100) }}%</td>
+                <td>
+                  ({{ box.center[0].toFixed(1) }}, {{ box.center[1].toFixed(1) }},
+                  {{ box.center[2].toFixed(1) }})
+                </td>
+                <td>{{ ((box.yaw_rad * 180) / Math.PI).toFixed(0) }}°</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.diy-panel {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.diy-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px 8px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.diy-tab {
+  height: 28px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: var(--radius-xs) var(--radius-xs) 0 0;
+  background: transparent;
+  color: var(--text-soft);
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+
+  &:hover {
+    color: var(--text);
+    background: var(--surface-hover);
+  }
+
+  &.is-active {
+    background: var(--panel);
+    border-color: var(--line);
+    color: var(--text);
+    margin-bottom: -1px;
+    padding-bottom: 1px;
+  }
+}
+
+.tab-count {
+  padding: 0 5px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: var(--radius-xs);
+  background: var(--panel-soft);
+  border: 1px solid var(--line-strong);
+  color: var(--signal-blue);
+  font-size: 10px;
+}
+
+.diy-body,
+.vla-body {
+  flex: 1;
+  min-height: 0;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.tpl-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tpl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-soft);
+  font-family: var(--sans);
+  font-size: 11px;
+
+  &:hover {
+    border-color: var(--line-strong);
+    color: var(--text);
+  }
+
+  &.is-selected {
+    background: var(--panel-soft);
+    border-color: var(--signal-blue);
+    color: var(--text);
+  }
+}
+
+.tpl-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+
+  &.is-on {
+    background: var(--signal-ok);
+  }
+}
+
+.tpl-hint-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tpl-hint {
+  font-size: 11px;
+  color: var(--text-soft);
+  line-height: 1.35;
+}
+
+.diy-editor {
+  width: 100%;
+  min-height: 120px;
+  flex: 1 1 130px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.45;
+  resize: vertical;
+  tab-size: 2;
+}
+
+.diy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.diy-status,
+.vla-feedback {
+  font-size: 11px;
+  color: var(--signal-ok);
+}
+
+.diy-console {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 92px;
+  max-height: 150px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.console-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.console-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.console-count {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.console-clear {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+
+.console-log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+}
+
+.console-empty {
+  color: var(--text-faint);
+  font-family: var(--sans);
+  font-size: 11px;
+  padding: 6px 0;
+}
+
+.log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  line-height: 1.35;
+  color: var(--text-soft);
+
+  &.is-warn .log-msg {
+    color: var(--signal-warn);
+  }
+
+  &.is-error .log-msg {
+    color: var(--signal-danger);
+  }
+}
+
+.log-ts {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.log-src {
+  color: var(--signal-blue);
+  flex-shrink: 0;
+}
+
+.log-msg {
+  word-break: break-word;
+}
+
+// VLA / VLM Tab
+.vla-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.prompt-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prompt-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.preset-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.preset-chip {
+  padding: 3px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text-soft);
+  font-family: var(--sans);
+  font-size: 10px;
+  text-align: left;
+
+  &:hover {
+    border-color: var(--line-strong);
+    color: var(--text);
+  }
+
+  &.is-active {
+    border-color: var(--signal-blue);
+    background: var(--surface-active);
+    color: var(--text);
+  }
+}
+
+.vla-metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 10px;
+}
+
+.leg-vx {
+  color: var(--signal-blue);
+}
+
+.leg-yaw {
+  color: var(--signal-warn);
+}
+
+.chart-box {
+  width: 100%;
+  height: 104px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.action-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.svg-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.svg-zero {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.svg-label {
+  fill: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.svg-curve-vx {
+  fill: none;
+  stroke: var(--signal-blue);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+
+.svg-curve-yaw {
+  fill: none;
+  stroke: var(--signal-warn);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+
+.gripper-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gripper-label {
+  font-size: 10px;
+  color: var(--text-soft);
+  white-space: nowrap;
+}
+
+.gripper-bar-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel-soft);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.gripper-bar-fill {
+  height: 100%;
+  background: var(--signal-ok);
+  transition: width 0.16s ease;
+}
+
+.gripper-val {
+  font-size: 10px;
+  color: var(--text);
+  min-width: 30px;
+  text-align: right;
+}
+
+.table-empty {
+  font-size: 11px;
+  color: var(--text-faint);
+  padding: 6px 2px;
+}
+
+.grounding-table-wrap {
+  overflow-x: auto;
+}
+
+.grounding-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10px;
+
+  th,
+  td {
+    padding: 4px 6px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    white-space: nowrap;
+  }
+
+  th {
+    color: var(--text-faint);
+    font-weight: 500;
+  }
+
+  td {
+    color: var(--text-soft);
+  }
+}
+
+.td-label {
+  color: var(--text);
+  font-family: var(--sans);
+  font-weight: 500;
+}
+
+.td-conf {
+  color: var(--signal-ok);
+}
+</style>

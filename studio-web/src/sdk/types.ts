@@ -158,12 +158,81 @@ export interface McapFileSummary {
   topics: string[]
 }
 
+export interface VlmDetection2D {
+  id: number
+  label: string
+  confidence: number
+  bbox_norm: [number, number, number, number]
+}
+
+export interface VlmBbox3D {
+  id: number
+  label: string
+  confidence: number
+  center: [number, number, number]
+  size: [number, number, number]
+  yaw_rad: number
+}
+
+export interface VlaActionStep {
+  step: number
+  x: number
+  y: number
+  z: number
+  yaw_rad: number
+  vx: number
+  yaw_rate: number
+  gripper: number
+}
+
+export interface VlaVlmOverlayPayload {
+  timestampNs: number
+  prompt: string
+  policy_name: string
+  vlm_latency_ms: number
+  vla_latency_ms: number
+  detections_2d: VlmDetection2D[]
+  bboxes_3d: VlmBbox3D[]
+  action_chunk: VlaActionStep[]
+}
+
+export interface OpenDatasetSummary {
+  id: string
+  name: string
+  format: string
+  category: 'pointcloud' | 'trajectory' | 'mcap'
+  path: string
+  gt_path?: string | null
+  size_bytes: number
+  summary_text: string
+  points_or_frames: number
+}
+
+export interface DebugStatsPayload {
+  ok: boolean
+  active_source: string
+  mode: string
+  ws_clients: number
+  frames_broadcast: number
+  map_voxels: number
+  uptime_s: number
+  last_parse_info: string
+  ros2_topic_map: Record<string, string>
+}
+
+export interface DiyAlertEntry {
+  ts: string
+  level: 'info' | 'warn' | 'error'
+  source: string
+  msg: string
+}
+
 // ==================== Studio Plugin SDK Contracts ====================
 
 export interface PanelPluginManifest {
   id: string
   title: string
-  category: '3D' | 'SLAM' | 'Calibration' | 'Telemetry' | 'Control' | 'System'
+  category: '3D' | 'SLAM' | 'Calibration' | 'Telemetry' | 'Control' | 'System' | 'Developer' | 'VLA'
   description: string
   icon: string
   entityPaths?: string[]
@@ -194,6 +263,7 @@ export interface SceneLayerPlugin {
   onPoseGraph?(pg: PoseGraphPayload): void
   onCameraFrame?(cam: CameraRgbFrame): void
   onMetrics?(metrics: StudioMetrics): void
+  onVlaOverlay?(vla: VlaVlmOverlayPayload): void
   /** Optional per-frame tick */
   update?(dtSec: number): void
   /** Optional slice & shader uniform updates */
@@ -254,5 +324,6 @@ export interface StudioStreamEvents {
   poseGraph: PoseGraphPayload
   cameraFrame: CameraRgbFrame
   telemetry: TelemetryTimelinePayload
+  vlaOverlay: VlaVlmOverlayPayload
   connected: boolean
 }

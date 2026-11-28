@@ -5,6 +5,7 @@
 //!                    [--simplecar-http http://127.0.0.1:8000]
 //!                    [--simplecar-foxglove ws://127.0.0.1:8765]
 //!                    [--mcap-dir /path/to/recordings]
+//!                    [--dataset-dir /path/to/datasets]
 //!                    [--source slam_demo]
 
 use std::env;
@@ -27,7 +28,8 @@ fn print_usage() {
            --simplecar-http <URL>        SimpleCar HTTP base URL (default: http://127.0.0.1:8000)\n\
            --simplecar-foxglove <URL>    SimpleCar Foxglove WS URL (default: ws://127.0.0.1:8765)\n\
            --mcap-dir <DIR>              Directory containing MCAP recordings\n\
-           --source <ID>                 Initial source: slam_demo | foxglove_ws | mcap_replay\n\
+           --dataset-dir <DIR>           Directory containing open-source robotics datasets\n\
+           --source <ID>                 Initial source: slam_demo | open_dataset | foxglove_ws | mcap_replay\n\
            -h, --help                    Show this help message",
         env!("CARGO_PKG_VERSION")
     );
@@ -50,6 +52,11 @@ fn main() {
     if let Ok(v) = env::var("ROBOSTUDIO_MCAP_DIR") {
         if !v.trim().is_empty() {
             cfg.mcap_dir = PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = env::var("ROBOSTUDIO_DATASET_DIR") {
+        if !v.trim().is_empty() {
+            cfg.dataset_dir = PathBuf::from(v);
         }
     }
 
@@ -99,6 +106,15 @@ fn main() {
                     process::exit(2);
                 }
             }
+            "--dataset-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.dataset_dir = PathBuf::from(v);
+                } else {
+                    eprintln!("error: --dataset-dir requires a value");
+                    process::exit(2);
+                }
+            }
             "--source" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -130,11 +146,12 @@ fn main() {
     };
 
     println!(
-        "[robostudio] listening on http://{} (binary WS: ws://{}/ws/bin, source={}, mcap_dir={})",
+        "[robostudio] listening on http://{} (binary WS: ws://{}/ws/bin, source={}, mcap_dir={}, dataset_dir={})",
         server.local_addr(),
         server.local_addr(),
         cfg.initial_source,
-        cfg.mcap_dir.display()
+        cfg.mcap_dir.display(),
+        cfg.dataset_dir.display()
     );
 
     loop {

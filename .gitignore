@@ -1,5 +1,6 @@
 /target
 /studio-web/node_modules
 /studio-web/dist
+/datasets
 .DS_Store
 *.log

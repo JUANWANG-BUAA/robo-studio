@@ -3,8 +3,8 @@ import type { DockNode, WorkspacePreset } from '../sdk/types'
 export const WORKSPACE_PRESETS: WorkspacePreset[] = [
   {
     id: 'slam-debug',
-    name: 'SLAM 建图与诊断',
-    description: '左侧实体图层、中央 3D 主视口、右侧雷视融合与 SLAM 精度示波器',
+    name: 'SLAM 建图',
+    description: '左侧实体图层与数据源、中央 3D 主视口、右侧雷视融合与 SLAM 精度示波器',
     layout: {
       type: 'split',
       id: 'split-slam-root',
@@ -51,7 +51,7 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
   },
   {
     id: 'calibration',
-    name: '外参标定台',
+    name: '外参标定',
     description: '宽幅雷视投影画布与 6-DoF 外参微调抽屉并排对照 3D 扫描点云',
     layout: {
       type: 'split',
@@ -79,7 +79,7 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
   },
   {
     id: 'teleop',
-    name: '实车联调与遥控',
+    name: '实车遥控',
     description: '主 3D 视口联动 SimpleCar-RS 摇杆、云台、升降柱与数据源切换',
     layout: {
       type: 'split',
@@ -121,7 +121,7 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
   },
   {
     id: 'mcap-audit',
-    name: 'MCAP 时间旅行审计',
+    name: 'MCAP 审计',
     description: '面向离线数据包回放：左侧数据与实体、中央 3D、右侧精度与雷视核查',
     layout: {
       type: 'split',
@@ -161,6 +161,57 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
               id: 'leaf-mcap-right-bottom',
               activeTabId: 'tab-mcap-proj',
               tabs: [{ id: 'tab-mcap-proj', pluginId: 'lidar-camera-proj', title: '雷视外参' }]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    id: 'dev-vla',
+    name: '开发 / VLA',
+    description: '左侧开源数据集与实体图层、中央 3D 主视口、右侧 DIY 热加载/VLA 具身台与开发剖析器',
+    layout: {
+      type: 'split',
+      id: 'split-dev-vla-root',
+      direction: 'row',
+      sizes: [0.22, 0.46, 0.32],
+      children: [
+        {
+          type: 'leaf',
+          id: 'leaf-dev-left',
+          activeTabId: 'tab-dev-src',
+          tabs: [
+            { id: 'tab-dev-src', pluginId: 'source-manager', title: '数据源' },
+            { id: 'tab-dev-ent', pluginId: 'entity-tree', title: '实体图层' }
+          ]
+        },
+        {
+          type: 'leaf',
+          id: 'leaf-dev-center',
+          activeTabId: 'tab-dev-3d',
+          tabs: [{ id: 'tab-dev-3d', pluginId: 'viewport-3d', title: '3D 视口' }]
+        },
+        {
+          type: 'split',
+          id: 'split-dev-right',
+          direction: 'column',
+          sizes: [0.56, 0.44],
+          children: [
+            {
+              type: 'leaf',
+              id: 'leaf-dev-right-top',
+              activeTabId: 'tab-dev-diy',
+              tabs: [{ id: 'tab-dev-diy', pluginId: 'diy-workbench', title: 'DIY / VLA 工坊' }]
+            },
+            {
+              type: 'leaf',
+              id: 'leaf-dev-right-bottom',
+              activeTabId: 'tab-dev-inspector',
+              tabs: [
+                { id: 'tab-dev-inspector', pluginId: 'dev-inspector', title: '开发剖析器' },
+                { id: 'tab-dev-proj', pluginId: 'lidar-camera-proj', title: '雷视外参' }
+              ]
             }
           ]
         }

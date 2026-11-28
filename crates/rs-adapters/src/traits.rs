@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use rs_core::slam::PoseGraph;
-use rs_core::wire::{TelemetryTimelinePayload, TfBatchPayload};
+use rs_core::wire::{TelemetryTimelinePayload, TfBatchPayload, VlaVlmOverlayPayload};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataSourceManifest {
@@ -51,6 +51,10 @@ pub enum AdapterEvent {
         timestamp_ns: u64,
         payload: TelemetryTimelinePayload,
     },
+    VlaVlmOverlay {
+        timestamp_ns: u64,
+        payload: VlaVlmOverlayPayload,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -77,6 +81,14 @@ pub trait DataSourceAdapter: Send {
     fn apply_timeline(&mut self, cmd: TimelineCommand) -> Vec<AdapterEvent>;
     /// Returns the latest telemetry/timeline snapshot.
     fn telemetry(&self) -> TelemetryTimelinePayload;
+    /// Updates the active VLA/VLM natural-language prompt and optionally emits an immediate overlay event.
+    fn set_vla_prompt(&mut self, _prompt: &str) -> Option<AdapterEvent> {
+        None
+    }
+    /// Optional structured metadata about the most recently parsed dataset/source.
+    fn last_parse_info(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Extensible plugin stub illustrating how Zenoh / ROS2 DDS / SocketCAN adapters register cleanly.
@@ -163,9 +175,26 @@ pub fn build_source_catalog(
                 "camera_rgb".to_string(),
                 "pose_graph".to_string(),
                 "tf".to_string(),
+                "vla_vlm".to_string(),
                 "time_travel".to_string(),
             ],
             status: status_for("slam_demo"),
+            default_url: None,
+        },
+        DataSourceManifest {
+            id: "open_dataset".to_string(),
+            name: "Open-Source Robotics Datasets (PCD/PLY/KITTI/TUM)".to_string(),
+            protocol: "rsb1-dataset".to_string(),
+            description: "Lossless PCD v0.7 (ascii/binary/LZF binary_compressed), PLY, KITTI Velodyne/Odometry & TUM RGB-D trajectories with real ATE/RPE & loop closures.".to_string(),
+            capabilities: vec![
+                "voxel_map".to_string(),
+                "live_scan".to_string(),
+                "pose_graph".to_string(),
+                "tf".to_string(),
+                "vla_vlm".to_string(),
+                "time_travel".to_string(),
+            ],
+            status: status_for("open_dataset"),
             default_url: None,
         },
         DataSourceManifest {

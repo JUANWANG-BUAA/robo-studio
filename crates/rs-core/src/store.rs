@@ -6,7 +6,8 @@ use crate::slam::PoseGraph;
 use crate::voxel::{VoxelHashMap, DEFAULT_VOXEL_SIZE_M};
 use crate::wire::{
     encode_camera_rgb24, encode_live_scan_points, encode_pose_graph, encode_telemetry_timeline,
-    encode_tf_batch, encode_voxel_chunk_delta, TelemetryTimelinePayload, TfBatchPayload,
+    encode_tf_batch, encode_vla_vlm_overlay, encode_voxel_chunk_delta, TelemetryTimelinePayload,
+    TfBatchPayload, VlaVlmOverlayPayload,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -56,14 +57,18 @@ pub struct CachedCameraFrame {
     pub rgb24: Vec<u8>,
 }
 
-/// Holds the active session's voxel map, latest sensor frames, pose graph, telemetry, and extrinsics.
+/// Holds the active session's voxel map, latest sensor frames, pose graph, VLA overlay, telemetry, and extrinsics.
 #[derive(Debug)]
 pub struct StudioStore {
     pub voxel_map: VoxelHashMap,
+    /// Optional lossless point-cloud buffer used for dense open-dataset PCD/PLY/BIN clouds (`voxel_size_mm <= 5`).
+    pub exact_points: Option<(u16, Vec<[f32; 4]>)>,
     pub latest_scan: Option<CachedLiveScan>,
     pub latest_tf: Option<(u64, TfBatchPayload)>,
     pub latest_pose_graph: Option<(u64, PoseGraph)>,
     pub latest_camera: Option<CachedCameraFrame>,
+    pub latest_vla: Option<(u64, VlaVlmOverlayPayload)>,
+    pub vla_prompt: String,
     pub telemetry: TelemetryTimelinePayload,
     pub extrinsics: ExtrinsicsConfig,
     seq: u32,
@@ -79,10 +84,14 @@ impl StudioStore {
     pub fn new(voxel_size_m: f32) -> Self {
         Self {
             voxel_map: VoxelHashMap::new(voxel_size_m),
+            exact_points: None,
             latest_scan: None,
             latest_tf: None,
             latest_pose_graph: None,
             latest_camera: None,
+            latest_vla: None,
+            vla_prompt: "Navigate courtyard under skybridge and inspect parked shuttle bay"
+                .to_string(),
             telemetry: TelemetryTimelinePayload::default(),
             extrinsics: ExtrinsicsConfig::default(),
             seq: 0,
@@ -95,12 +104,23 @@ impl StudioStore {
         self.seq
     }
 
+    #[inline]
+    pub fn total_map_points(&self) -> usize {
+        if let Some((_, pts)) = &self.exact_points {
+            pts.len()
+        } else {
+            self.voxel_map.len()
+        }
+    }
+
     pub fn reset_for_source(&mut self, source_id: &str, mode: &str) {
         self.voxel_map.clear();
+        self.exact_points = None;
         self.latest_scan = None;
         self.latest_tf = None;
         self.latest_pose_graph = None;
         self.latest_camera = None;
+        self.latest_vla = None;
         self.telemetry.source_id = source_id.to_string();
         self.telemetry.mode = mode.to_string();
         self.telemetry.marks.clear();
@@ -109,12 +129,15 @@ impl StudioStore {
 
     /// Builds the ordered list of `RSB1` binary frames needed to hydrate a newly connected WS client
     /// immediately (chunked full voxel map with `reset_map=true` on the first chunk, plus latest
-    /// TF, LiveScan, PoseGraph, CameraRgb24, and TelemetryAndTimeline).
+    /// TF, LiveScan, PoseGraph, CameraRgb24, VlaVlmOverlay, and TelemetryAndTimeline).
     pub fn build_initial_snapshot_frames(&mut self, chunk_size: usize) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         let now_ns = self.telemetry.cursor_ns;
-        let all_voxels = self.voxel_map.snapshot_all();
-        let voxel_mm = self.voxel_map.voxel_size_mm();
+        let (voxel_mm, all_voxels) = if let Some((mm, pts)) = &self.exact_points {
+            (*mm, pts.clone())
+        } else {
+            (self.voxel_map.voxel_size_mm(), self.voxel_map.snapshot_all())
+        };
         let step = chunk_size.max(512);
 
         if all_voxels.is_empty() {
@@ -160,6 +183,10 @@ impl StudioStore {
                 cam.frame_seq,
                 &cam.rgb24,
             ));
+        }
+        if let Some((ts, vla)) = self.latest_vla.clone() {
+            let seq = self.next_seq();
+            frames.push(encode_vla_vlm_overlay(ts, seq, &vla));
         }
         let tel = self.telemetry.clone();
         let seq = self.next_seq();

@@ -10,6 +10,8 @@ import SlamDiagnosticsPanel from '../plugins/SlamDiagnosticsPanel.vue'
 import EntityTreePanel from '../plugins/EntityTreePanel.vue'
 import SourceManagerPanel from '../plugins/SourceManagerPanel.vue'
 import TeleopBridgePanel from '../plugins/TeleopBridgePanel.vue'
+import DiyWorkbenchPanel from '../plugins/DiyWorkbenchPanel.vue'
+import DevInspectorPanel from '../plugins/DevInspectorPanel.vue'
 
 class StudioPluginRegistry {
   readonly panels: Ref<PanelPluginManifest[]> = ref([])
@@ -47,6 +49,17 @@ class StudioPluginRegistry {
         ...this.layerVisibility.value,
         [layer.id]: layer.defaultVisible
       }
+    }
+  }
+
+  removeSceneLayerPlugin(id: string): void {
+    const idx = this.sceneLayers.value.findIndex((l) => l.id === id)
+    if (idx < 0) return
+    this.sceneLayers.value = this.sceneLayers.value.filter((l) => l.id !== id)
+    if (id in this.layerVisibility.value) {
+      const next = { ...this.layerVisibility.value }
+      delete next[id]
+      this.layerVisibility.value = next
     }
   }
 
@@ -101,15 +114,15 @@ export function registerBuiltinPlugins(): void {
   if (builtinsRegistered) return
   builtinsRegistered = true
 
-  // 6 Built-in Panel Plugins
+  // 8 Built-in Panel Plugins
   pluginRegistry.definePanelPlugin({
     id: 'viewport-3d',
     title: '3D 场景视口',
     defaultTitle: '3D 视口',
     category: '3D',
-    description: '高密度体素地图、实时激光扫描、位姿图回环、TF 坐标树与机器人模型 GPU 渲染视口',
+    description: '高密度体素地图、实时激光扫描、位姿图回环、VLA 规划轨迹与机器人模型 GPU 渲染视口',
     icon: '3D',
-    entityPaths: ['/map/voxels', '/lidar/scan', '/slam/pose_graph', '/tf'],
+    entityPaths: ['/map/voxels', '/lidar/scan', '/slam/pose_graph', '/tf', '/vla/plan_and_semantics'],
     component: Viewport3DPanel
   })
 
@@ -118,9 +131,9 @@ export function registerBuiltinPlugins(): void {
     title: '雷视融合与外参标定',
     defaultTitle: '雷视外参',
     category: 'Calibration',
-    description: '实时 6-DoF 外参矩阵投影叠加、焦距内参调节与激光点云边缘对齐标定台',
+    description: '实时 6-DoF 外参矩阵投影叠加、VLM 2D 检测框与激光点云边缘对齐标定台',
     icon: 'CAL',
-    entityPaths: ['/camera/rgb', '/lidar/scan'],
+    entityPaths: ['/camera/rgb', '/lidar/scan', '/vla/plan_and_semantics'],
     component: LidarCameraProjPanel
   })
 
@@ -142,16 +155,16 @@ export function registerBuiltinPlugins(): void {
     category: 'System',
     description: '3D 图层插件显隐开关、实时数据流 EntityPath 频率监控与已注册插件清单',
     icon: 'ENT',
-    entityPaths: ['/map/voxels', '/lidar/scan', '/camera/rgb', '/slam/pose_graph', '/tf'],
+    entityPaths: ['/map/voxels', '/lidar/scan', '/camera/rgb', '/slam/pose_graph', '/tf', '/vla/plan_and_semantics'],
     component: EntityTreePanel
   })
 
   pluginRegistry.definePanelPlugin({
     id: 'source-manager',
-    title: '数据源与 MCAP',
+    title: '数据源与开放数据集',
     defaultTitle: '数据源',
     category: 'System',
-    description: '切换高密度 SLAM 基准演示、SimpleCar-RS 实车 Foxglove 直连与 MCAP 离线回放',
+    description: '加载开源点云/轨迹数据集 (PCD/KITTI/TUM/MCAP)、拖拽上传本地文件与切换实车直连',
     icon: 'SRC',
     component: SourceManagerPanel
   })
@@ -166,12 +179,42 @@ export function registerBuiltinPlugins(): void {
     component: TeleopBridgePanel
   })
 
-  // 4 Built-in Protocol Plugins
+  pluginRegistry.definePanelPlugin({
+    id: 'diy-workbench',
+    title: 'DIY / VLA 工坊',
+    defaultTitle: 'DIY / VLA 工坊',
+    category: 'Developer',
+    description: '热加载自定义 3D 图层/实时审计脚本，并操控 VLA 自然语言指令与 16 步动作规划视界',
+    icon: 'DIY',
+    entityPaths: ['/vla/plan_and_semantics', '/diy/safety_fence'],
+    component: DiyWorkbenchPanel
+  })
+
+  pluginRegistry.definePanelPlugin({
+    id: 'dev-inspector',
+    title: '开发剖析器',
+    defaultTitle: '开发剖析器',
+    category: 'Developer',
+    description: 'RSB1 帧协议流量剖析、实时 SE(3) 位姿矩阵、ROS 2 Topic 映射与一键诊断/论文图导出',
+    icon: 'DEV',
+    entityPaths: ['/tf', '/vla/plan_and_semantics'],
+    component: DevInspectorPanel
+  })
+
+  // 5 Built-in Protocol Plugins
   pluginRegistry.defineProtocolPlugin({
     id: 'slam_demo',
     name: 'SLAM 基准演示引擎',
     protocol: 'RSB1 / Internal Generator',
-    description: '内置高密度 3D 园区体素地图、实时激光雷达扫描、回环闭合与同步 RGB 相机标定流',
+    description: '内置高密度 3D 园区体素地图、实时激光雷达扫描、回环闭合、VLA 轨迹与同步 RGB 流',
+    bidirectional: false
+  })
+
+  pluginRegistry.defineProtocolPlugin({
+    id: 'open_dataset',
+    name: '开源数据集实测引擎',
+    protocol: 'PCD / PLY / KITTI / TUM / MCAP',
+    description: '原生 Rust 解析标准开源点云与位姿轨迹基准数据集，支持拖拽上传本地文件即时可视化',
     bidirectional: false
   })
 

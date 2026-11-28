@@ -157,7 +157,7 @@ export class StudioSceneEngine {
   private readonly controls: OrbitControls
   private readonly edlPass: EdlPass
   private readonly layers: BuiltinSceneLayerSet
-  private readonly mountedLayerIds = new Set<string>()
+  private readonly mountedLayers = new Map<string, SceneLayerPlugin>()
   private readonly layerContext: SceneLayerContext
 
   private readonly gridHandle: { object: THREE.LineSegments; dispose: () => void }
@@ -204,7 +204,8 @@ export class StudioSceneEngine {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
-      alpha: false
+      alpha: false,
+      preserveDrawingBuffer: true
     })
     this.renderer.setPixelRatio(pixelRatio)
     this.renderer.setSize(initW, initH, false)
@@ -270,6 +271,9 @@ export class StudioSceneEngine {
     // Subscribe to binary stream + reactive registry state
     this.bindStreamsAndRegistry()
     this.replayBufferedState()
+    if (studioStream.connected.value && this.layers.voxelMap.getMapPointCount() === 0) {
+      void studioStream.requestRehydrate()
+    }
 
     // ResizeObserver for seamless Dock pane resizes
     this.resizeObserver = new ResizeObserver(() => {
@@ -283,12 +287,47 @@ export class StudioSceneEngine {
   }
 
   private mountAllRegisteredLayers(): void {
+    const activeById = new Map<string, SceneLayerPlugin>()
     for (const layer of pluginRegistry.sceneLayers.value) {
-      if (this.mountedLayerIds.has(layer.id)) continue
+      activeById.set(layer.id, layer)
+    }
+
+    // Dispose layers that were removed or hot-replaced by a new instance
+    for (const [id, mounted] of this.mountedLayers.entries()) {
+      const latest = activeById.get(id)
+      if (!latest || latest !== mounted) {
+        try {
+          mounted.dispose()
+        } catch (err) {
+          console.error(`[StudioSceneEngine] dispose failed for layer "${id}":`, err)
+        }
+        this.mountedLayers.delete(id)
+      }
+    }
+
+    // Mount any newly registered or hot-replaced layers immediately
+    for (const layer of pluginRegistry.sceneLayers.value) {
+      if (this.mountedLayers.get(layer.id) === layer) continue
       layer.mount(this.layerContext)
       layer.setVisible(pluginRegistry.isLayerVisible(layer.id))
-      this.mountedLayerIds.add(layer.id)
+      this.mountedLayers.set(layer.id, layer)
+      this.replayStateToLayer(layer)
     }
+  }
+
+  private replayStateToLayer(layer: SceneLayerPlugin): void {
+    const tf = studioStream.latestTf.value
+    if (tf) layer.onTfBatch?.(tf)
+    const pg = studioStream.latestPoseGraph.value
+    if (pg) layer.onPoseGraph?.(pg)
+    const cam = studioStream.latestCamera.value
+    if (cam) layer.onCameraFrame?.(cam)
+    const scan = studioStream.latestScan.value
+    if (scan) layer.onLiveScan?.(scan)
+    const telemetry = studioStream.latestTelemetry.value
+    if (telemetry) layer.onMetrics?.(telemetry.metrics)
+    const vla = studioStream.latestVla.value
+    if (vla) layer.onVlaOverlay?.(vla)
   }
 
   private getActiveLayers(): SceneLayerPlugin[] {
@@ -326,6 +365,11 @@ export class StudioSceneEngine {
         for (const layer of this.getActiveLayers()) {
           layer.onMetrics?.(telemetry.metrics)
         }
+      }),
+      studioStream.on('vlaOverlay', (vla) => {
+        for (const layer of this.getActiveLayers()) {
+          layer.onVlaOverlay?.(vla)
+        }
       })
     )
 
@@ -361,25 +405,8 @@ export class StudioSceneEngine {
   }
 
   private replayBufferedState(): void {
-    const tf = studioStream.latestTf.value
-    if (tf) {
-      for (const layer of this.getActiveLayers()) layer.onTfBatch?.(tf)
-    }
-    const pg = studioStream.latestPoseGraph.value
-    if (pg) {
-      for (const layer of this.getActiveLayers()) layer.onPoseGraph?.(pg)
-    }
-    const cam = studioStream.latestCamera.value
-    if (cam) {
-      for (const layer of this.getActiveLayers()) layer.onCameraFrame?.(cam)
-    }
-    const scan = studioStream.latestScan.value
-    if (scan) {
-      for (const layer of this.getActiveLayers()) layer.onLiveScan?.(scan)
-    }
-    const telemetry = studioStream.latestTelemetry.value
-    if (telemetry) {
-      for (const layer of this.getActiveLayers()) layer.onMetrics?.(telemetry.metrics)
+    for (const layer of this.getActiveLayers()) {
+      this.replayStateToLayer(layer)
     }
   }
 
@@ -562,6 +589,17 @@ export class StudioSceneEngine {
     return this.layers.measure.getMeasurement()
   }
 
+  public capturePngDataUrl(): string | null {
+    if (this.disposed) return null
+    try {
+      this.edlPass.render(this.renderer, this.scene, this.camera, this.edlEnabled)
+      return this.renderer.domElement.toDataURL('image/png')
+    } catch (err) {
+      console.error('[StudioSceneEngine] PNG capture failed:', err)
+      return null
+    }
+  }
+
   public getStats(): ViewportStats {
     return {
       fps: Math.round(this.smoothedFps),
@@ -591,10 +629,10 @@ export class StudioSceneEngine {
     for (const stop of this.watchStops) stop()
     this.watchStops.length = 0
 
-    for (const layer of this.layers.all) {
+    for (const layer of this.mountedLayers.values()) {
       layer.dispose()
     }
-    this.mountedLayerIds.clear()
+    this.mountedLayers.clear()
 
     this.gridHandle.dispose()
     this.originHandle.dispose()

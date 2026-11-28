@@ -14,16 +14,18 @@ use serde_json::Value;
 
 use rs_adapters::foxglove_ws::FoxgloveWsAdapter;
 use rs_adapters::mcap_source::McapReplayAdapter;
+use rs_adapters::open_dataset::OpenDatasetAdapter;
 use rs_adapters::simplecar_http::proxy_request;
 use rs_adapters::slam_demo::SlamDemoAdapter;
 use rs_adapters::traits::{
     build_source_catalog, AdapterEvent, DataSourceAdapter, TimelineCommand, ZenohRos2PluginStub,
 };
+use rs_core::dataset::discover_open_datasets;
 use rs_core::mcap_reader::discover_mcap_files;
 use rs_core::store::{CachedCameraFrame, CachedLiveScan, ExtrinsicsConfig, StudioStore};
 use rs_core::wire::{
     encode_camera_rgb24, encode_live_scan_points, encode_pose_graph, encode_telemetry_timeline,
-    encode_tf_batch, encode_voxel_chunk_delta,
+    encode_tf_batch, encode_vla_vlm_overlay, encode_voxel_chunk_delta,
 };
 
 use crate::ws_bin::WsBinHub;
@@ -33,6 +35,7 @@ mod embedded_static {
 }
 
 const MAX_HTTP_REQ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UPLOAD_REQ_BYTES: usize = 16 * 1024 * 1024;
 const TICK_INTERVAL_MS: u64 = 50; // 20 Hz
 
 #[derive(Debug, Clone)]
@@ -41,6 +44,7 @@ pub struct ServerConfig {
     pub simplecar_http_url: String,
     pub simplecar_foxglove_url: String,
     pub mcap_dir: PathBuf,
+    pub dataset_dir: PathBuf,
     pub initial_source: String,
 }
 
@@ -50,7 +54,12 @@ impl Default for ServerConfig {
             bind_addr: "127.0.0.1:9000".to_string(),
             simplecar_http_url: "http://127.0.0.1:8000".to_string(),
             simplecar_foxglove_url: "ws://127.0.0.1:8765".to_string(),
-            mcap_dir: PathBuf::from("/Users/juanwang/code/project_python/graduate/simplecar-rs/recordings"),
+            mcap_dir: PathBuf::from(
+                "/Users/juanwang/code/project_python/graduate/simplecar-rs/recordings",
+            ),
+            dataset_dir: PathBuf::from(
+                "/Users/juanwang/code/project_python/graduate/robo-studio/datasets",
+            ),
             initial_source: "slam_demo".to_string(),
         }
     }
@@ -60,6 +69,7 @@ struct RuntimeState {
     adapter: Box<dyn DataSourceAdapter>,
     store: StudioStore,
     active_source_id: String,
+    last_parse_info: Option<Value>,
 }
 
 struct SharedApp {
@@ -84,11 +94,12 @@ impl StudioServer {
         let addr = listener.local_addr()?;
 
         let (initial_id, mut adapter) =
-            create_adapter(&config.initial_source, None, None, &config)
+            create_adapter(&config.initial_source, None, None, None, None, &config)
                 .unwrap_or_else(|_| ("slam_demo".to_string(), Box::new(SlamDemoAdapter::new())));
 
         let mut store = StudioStore::default();
         store.reset_for_source(&initial_id, adapter.mode());
+        let last_parse_info = adapter.last_parse_info();
         // Prime initial frame immediately so first client sees populated state right away!
         let prime_events = adapter.tick(0.05);
         let _ = apply_events_to_store(&mut store, prime_events);
@@ -99,6 +110,7 @@ impl StudioServer {
                 adapter,
                 store,
                 active_source_id: initial_id,
+                last_parse_info,
             }),
             ws_hub: WsBinHub::new(),
             started_at: Instant::now(),
@@ -174,10 +186,47 @@ fn create_adapter(
     source_id: &str,
     custom_url: Option<&str>,
     mcap_path: Option<&str>,
+    dataset_id: Option<&str>,
+    gt_path: Option<&str>,
     config: &ServerConfig,
 ) -> Result<(String, Box<dyn DataSourceAdapter>), String> {
     match source_id {
         "slam_demo" => Ok(("slam_demo".to_string(), Box::new(SlamDemoAdapter::new()))),
+        "open_dataset" => {
+            let adapter = if let Some(ds_id) = dataset_id {
+                let datasets = discover_open_datasets(&config.dataset_dir);
+                let found = datasets.iter().find(|d| d.id == ds_id || d.name == ds_id);
+                if let Some(summary) = found {
+                    OpenDatasetAdapter::from_summary(summary)?
+                } else {
+                    // Fallback: treat dataset_id as direct path if it points to a file
+                    let p = PathBuf::from(ds_id);
+                    if p.is_file() {
+                        OpenDatasetAdapter::from_path(&p, gt_path.map(std::path::Path::new))?
+                    } else {
+                        return Err(format!(
+                            "open dataset '{ds_id}' not found in {}",
+                            config.dataset_dir.display()
+                        ));
+                    }
+                }
+            } else if let Some(p) = mcap_path {
+                OpenDatasetAdapter::from_path(
+                    std::path::Path::new(p),
+                    gt_path.map(std::path::Path::new),
+                )?
+            } else {
+                let datasets = discover_open_datasets(&config.dataset_dir);
+                let first = datasets.first().ok_or_else(|| {
+                    format!(
+                        "no open datasets found in {}",
+                        config.dataset_dir.display()
+                    )
+                })?;
+                OpenDatasetAdapter::from_summary(first)?
+            };
+            Ok(("open_dataset".to_string(), Box::new(adapter)))
+        }
         "foxglove_ws" | "foxglove_simplecar" => {
             let url = custom_url.unwrap_or(&config.simplecar_foxglove_url);
             Ok((
@@ -240,13 +289,27 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
                 voxel_size_mm,
                 points,
             } => {
-                if reset_map {
-                    store.voxel_map.clear();
+                if voxel_size_mm <= 5 {
+                    if reset_map {
+                        store.voxel_map.clear();
+                        store.exact_points = Some((voxel_size_mm, Vec::new()));
+                    }
+                    if !points.is_empty() {
+                        let (_, buf) = store
+                            .exact_points
+                            .get_or_insert_with(|| (voxel_size_mm, Vec::new()));
+                        buf.extend_from_slice(&points);
+                    }
+                } else {
+                    if reset_map {
+                        store.exact_points = None;
+                        store.voxel_map.clear();
+                    }
+                    if !points.is_empty() {
+                        store.voxel_map.insert_points_bulk(&points);
+                    }
                 }
-                if !points.is_empty() {
-                    store.voxel_map.insert_points_bulk(&points);
-                }
-                store.telemetry.metrics.map_voxels = store.voxel_map.len() as u64;
+                store.telemetry.metrics.map_voxels = store.total_map_points() as u64;
                 let seq = store.next_seq();
                 frames.push(encode_voxel_chunk_delta(
                     timestamp_ns,
@@ -311,11 +374,20 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
                 mut payload,
             } => {
                 if payload.metrics.map_voxels == 0 {
-                    payload.metrics.map_voxels = store.voxel_map.len() as u64;
+                    payload.metrics.map_voxels = store.total_map_points() as u64;
                 }
                 let seq = store.next_seq();
                 let bin = encode_telemetry_timeline(timestamp_ns, seq, &payload);
                 store.telemetry = payload;
+                frames.push(bin);
+            }
+            AdapterEvent::VlaVlmOverlay {
+                timestamp_ns,
+                payload,
+            } => {
+                let seq = store.next_seq();
+                let bin = encode_vla_vlm_overlay(timestamp_ns, seq, &payload);
+                store.latest_vla = Some((timestamp_ns, payload));
                 frames.push(bin);
             }
         }
@@ -330,19 +402,25 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut tmp = [0u8; 2048];
+enum ReadHttpError {
+    Io,
+    PayloadTooLarge(usize),
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadHttpError> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
     let header_end;
 
     loop {
-        let n = stream.read(&mut tmp)?;
+        let n = stream.read(&mut tmp).map_err(|_| ReadHttpError::Io)?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+            return Err(ReadHttpError::Io);
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -350,10 +428,7 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
             break;
         }
         if buf.len() > 64 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP header too large",
-            ));
+            return Err(ReadHttpError::Io);
         }
     }
 
@@ -363,11 +438,10 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
     let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
 
     let mut headers = HashMap::new();
     for line in lines {
@@ -376,25 +450,39 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
         }
     }
 
+    let max_body = if path == "/api/datasets/upload" {
+        MAX_UPLOAD_REQ_BYTES
+    } else {
+        MAX_HTTP_REQ_BYTES
+    };
     let content_len: usize = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_HTTP_REQ_BYTES);
+        .unwrap_or(0);
+    if content_len > max_body {
+        return Err(ReadHttpError::PayloadTooLarge(max_body));
+    }
 
-    let mut body = buf[header_end + 4..].to_vec();
+    if content_len > 256 * 1024 {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    }
+
+    let mut body = Vec::with_capacity(content_len);
+    body.extend_from_slice(&buf[header_end + 4..]);
+    let mut chunk_buf = [0u8; 16384];
     while body.len() < content_len {
-        let n = stream.read(&mut tmp)?;
+        let n = stream.read(&mut chunk_buf).map_err(|_| ReadHttpError::Io)?;
         if n == 0 {
             break;
         }
-        body.extend_from_slice(&tmp[..n]);
+        body.extend_from_slice(&chunk_buf[..n]);
     }
     body.truncate(content_len);
 
     Ok(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     })
@@ -403,7 +491,18 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
 fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
-        Err(_) => return,
+        Err(ReadHttpError::PayloadTooLarge(limit)) => {
+            send_json(
+                &mut stream,
+                413,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": format!("payload exceeds limit of {limit} bytes"),
+                }),
+            );
+            return;
+        }
+        Err(ReadHttpError::Io) => return,
     };
 
     // WebSocket upgrade on GET /ws/bin
@@ -411,7 +510,7 @@ fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
         if let Some(ws_key) = req.headers.get("sec-websocket-key") {
             let initial_frames = {
                 let mut rt = app.runtime.lock().unwrap();
-                rt.store.build_initial_snapshot_frames(8192)
+                rt.store.build_initial_snapshot_frames(16_384)
             };
             app.ws_hub
                 .accept_upgraded_client(stream, ws_key, initial_frames);
@@ -430,7 +529,7 @@ fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
         let resp = "HTTP/1.1 204 No Content\r\n\
              Access-Control-Allow-Origin: *\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization, X-Filename\r\n\
              Content-Length: 0\r\n\
              Connection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
@@ -445,7 +544,7 @@ fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
                 (
                     rt.active_source_id.clone(),
                     rt.adapter.mode().to_string(),
-                    rt.store.voxel_map.len(),
+                    rt.store.total_map_points(),
                 )
             };
             send_json(
@@ -463,6 +562,75 @@ fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
                 }),
             );
         }
+        ("GET", "/api/debug/stats") => {
+            let (active_source, mode, map_voxels, last_parse_info) = {
+                let rt = app.runtime.lock().unwrap();
+                (
+                    rt.active_source_id.clone(),
+                    rt.adapter.mode().to_string(),
+                    rt.store.total_map_points(),
+                    rt.last_parse_info.clone(),
+                )
+            };
+            send_json(
+                &mut stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "active_source": active_source,
+                    "mode": mode,
+                    "ws_clients": app.ws_hub.client_count(),
+                    "frames_broadcast": app.ws_hub.frames_broadcast(),
+                    "map_voxels": map_voxels,
+                    "uptime_s": app.started_at.elapsed().as_secs_f64(),
+                    "last_parse_info": last_parse_info,
+                    "ros2_topic_map": {
+                        "/map/voxels": "/slam/global_map",
+                        "/lidar/scan": "/livox/lidar",
+                        "/camera/rgb": "/camera/color/image_raw",
+                        "/slam/pose_graph": "/slam/pose_graph",
+                        "/tf": "/tf",
+                        "/vla/plan_and_semantics": "/vla/action_chunk"
+                    }
+                }),
+            );
+        }
+        ("GET", "/api/datasets/list") => {
+            let datasets = discover_open_datasets(&app.config.dataset_dir);
+            send_json(
+                &mut stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "dir": app.config.dataset_dir.display().to_string(),
+                    "datasets": datasets,
+                }),
+            );
+        }
+        ("POST", "/api/datasets/upload") => {
+            handle_dataset_upload(&mut stream, &req, &app);
+        }
+        ("GET", "/api/vla/state") => {
+            let (prompt, overlay) = {
+                let rt = app.runtime.lock().unwrap();
+                (
+                    rt.store.vla_prompt.clone(),
+                    rt.store.latest_vla.as_ref().map(|(_, p)| p.clone()),
+                )
+            };
+            send_json(
+                &mut stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "prompt": prompt,
+                    "overlay": overlay,
+                }),
+            );
+        }
+        ("POST", "/api/vla/prompt") => {
+            handle_vla_prompt(&mut stream, &req.body, &app);
+        }
         ("GET", "/api/sources") => {
             let active = app.runtime.lock().unwrap().active_source_id.clone();
             let sources = build_source_catalog(&active, &app.config.simplecar_foxglove_url);
@@ -478,6 +646,21 @@ fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
         }
         ("POST", "/api/sources/select") => {
             handle_select_source(&mut stream, &req.body, &app);
+        }
+        ("POST", "/api/ws/rehydrate") => {
+            let frames = {
+                let mut rt = app.runtime.lock().unwrap();
+                rt.store.build_initial_snapshot_frames(16_384)
+            };
+            let count = frames.len();
+            for frame in &frames {
+                app.ws_hub.broadcast_binary(frame);
+            }
+            send_json(
+                &mut stream,
+                200,
+                &serde_json::json!({ "ok": true, "frames": count }),
+            );
         }
         ("GET", "/api/timeline") => {
             let tel = app.runtime.lock().unwrap().adapter.telemetry();
@@ -566,6 +749,8 @@ struct SelectSourceBody {
     url: Option<String>,
     #[serde(alias = "path")]
     mcap_path: Option<String>,
+    dataset_id: Option<String>,
+    gt_path: Option<String>,
 }
 
 fn handle_select_source(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
@@ -585,6 +770,8 @@ fn handle_select_source(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp
         &parsed.source_id,
         parsed.url.as_deref(),
         parsed.mcap_path.as_deref(),
+        parsed.dataset_id.as_deref(),
+        parsed.gt_path.as_deref(),
         &app.config,
     ) {
         Ok(v) => v,
@@ -594,11 +781,14 @@ fn handle_select_source(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp
         }
     };
 
-    let (frames, tel) = {
+    let (frames, tel, parse_info) = {
         let mut rt = app.runtime.lock().unwrap();
+        let prompt = rt.store.vla_prompt.clone();
+        let _ = new_adapter.set_vla_prompt(&prompt);
         rt.store.reset_for_source(&new_id, new_adapter.mode());
+        let parse_info = new_adapter.last_parse_info();
         let mut frames = Vec::new();
-        // Broadcast explicit map reset immediately to connected clients
+        // Broadcast explicit map + pose-graph reset immediately to connected clients
         let seq = rt.store.next_seq();
         frames.push(encode_voxel_chunk_delta(
             0,
@@ -607,12 +797,19 @@ fn handle_select_source(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp
             rt.store.voxel_map.voxel_size_mm(),
             &[],
         ));
+        let seq_pg = rt.store.next_seq();
+        frames.push(encode_pose_graph(
+            0,
+            seq_pg,
+            &rs_core::slam::PoseGraph::default(),
+        ));
         let prime = new_adapter.tick(0.05);
         frames.extend(apply_events_to_store(&mut rt.store, prime));
         let tel = new_adapter.telemetry();
         rt.adapter = new_adapter;
         rt.active_source_id = new_id.clone();
-        (frames, tel)
+        rt.last_parse_info = parse_info.clone();
+        (frames, tel, parse_info)
     };
 
     for frame in &frames {
@@ -626,6 +823,146 @@ fn handle_select_source(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp
             "ok": true,
             "active_source": new_id,
             "timeline": tel,
+            "parse_info": parse_info,
+        }),
+    );
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn handle_dataset_upload(stream: &mut TcpStream, req: &HttpRequest, app: &Arc<SharedApp>) {
+    let filename = extract_query_param(&req.query, "filename")
+        .or_else(|| req.headers.get("x-filename").cloned())
+        .unwrap_or_else(|| "uploaded_dataset.pcd".to_string());
+
+    let (mut adapter, summary) = match OpenDatasetAdapter::from_uploaded_bytes(&filename, &req.body)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(stream, 400, &serde_json::json!({ "ok": false, "error": e }));
+            return;
+        }
+    };
+
+    let (frames, tel, parse_info) = {
+        let mut rt = app.runtime.lock().unwrap();
+        let prompt = rt.store.vla_prompt.clone();
+        let _ = adapter.set_vla_prompt(&prompt);
+        rt.store.reset_for_source("open_dataset", adapter.mode());
+        let parse_info = adapter.last_parse_info();
+        let mut frames = Vec::new();
+        let seq = rt.store.next_seq();
+        frames.push(encode_voxel_chunk_delta(0, seq, true, 1, &[]));
+        let prime = adapter.tick(0.05);
+        frames.extend(apply_events_to_store(&mut rt.store, prime));
+        let tel = adapter.telemetry();
+        rt.adapter = Box::new(adapter);
+        rt.active_source_id = "open_dataset".to_string();
+        rt.last_parse_info = parse_info.clone();
+        (frames, tel, parse_info)
+    };
+
+    for frame in &frames {
+        app.ws_hub.broadcast_binary(frame);
+    }
+
+    send_json(
+        stream,
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "active_source": "open_dataset",
+            "dataset": summary,
+            "parse_info": parse_info,
+            "timeline": tel,
+        }),
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct VlaPromptBody {
+    prompt: String,
+}
+
+fn handle_vla_prompt(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
+    let parsed: VlaPromptBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &serde_json::json!({ "ok": false, "error": format!("invalid VLA prompt JSON: {e}") }),
+            );
+            return;
+        }
+    };
+    let clean_prompt = parsed.prompt.trim().to_string();
+    if clean_prompt.is_empty() {
+        send_json(
+            stream,
+            400,
+            &serde_json::json!({ "ok": false, "error": "prompt must not be empty" }),
+        );
+        return;
+    }
+
+    let (frames, overlay) = {
+        let mut rt = app.runtime.lock().unwrap();
+        rt.store.vla_prompt = clean_prompt.clone();
+        let ev = rt.adapter.set_vla_prompt(&clean_prompt);
+        let frames = if let Some(e) = ev {
+            apply_events_to_store(&mut rt.store, vec![e])
+        } else {
+            Vec::new()
+        };
+        let overlay = rt.store.latest_vla.as_ref().map(|(_, p)| p.clone());
+        (frames, overlay)
+    };
+
+    for frame in &frames {
+        app.ws_hub.broadcast_binary(frame);
+    }
+
+    send_json(
+        stream,
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "prompt": clean_prompt,
+            "overlay": overlay,
         }),
     );
 }
@@ -797,6 +1134,7 @@ fn status_reason(code: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -816,7 +1154,7 @@ fn send_raw(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, X-Filename\r\n\
          Connection: close\r\n\r\n",
         status_reason(status),
         body.len()
@@ -953,6 +1291,7 @@ mod tests {
         let mut saw_pg = false;
         let mut saw_cam = false;
         let mut saw_tel = false;
+        let mut saw_vla = false;
 
         for _ in 0..32 {
             let frame = read_ws_frame(&mut ws, 4 * 1024 * 1024)
@@ -966,8 +1305,9 @@ mod tests {
                 RsbMessage::PoseGraph { .. } => saw_pg = true,
                 RsbMessage::CameraRgb24 { .. } => saw_cam = true,
                 RsbMessage::TelemetryAndTimeline { .. } => saw_tel = true,
+                RsbMessage::VlaVlmOverlay { .. } => saw_vla = true,
             }
-            if saw_voxel && saw_tf && saw_scan && saw_pg && saw_cam && saw_tel {
+            if saw_voxel && saw_tf && saw_scan && saw_pg && saw_cam && saw_tel && saw_vla {
                 break;
             }
         }
@@ -977,6 +1317,7 @@ mod tests {
         assert!(saw_pg, "missing PoseGraph on /ws/bin");
         assert!(saw_cam, "missing CameraRgb24 on /ws/bin");
         assert!(saw_tel, "missing TelemetryAndTimeline on /ws/bin");
+        assert!(saw_vla, "missing VlaVlmOverlay (0x07) on /ws/bin");
 
         // 4. Test timeline control API (pause, seek, speed, play)
         let (code, tel) = http_post_json(

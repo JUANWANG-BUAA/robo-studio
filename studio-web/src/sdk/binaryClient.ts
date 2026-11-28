@@ -2,13 +2,17 @@ import { ref, shallowRef, type Ref, type ShallowRef } from 'vue'
 import type {
   CameraRgbFrame,
   DataSourceManifest,
+  DebugStatsPayload,
+  DiyAlertEntry,
   ExtrinsicsConfig,
   LiveScanFrame,
   McapFileSummary,
+  OpenDatasetSummary,
   PoseGraphPayload,
   StudioStreamEvents,
   TelemetryTimelinePayload,
   TfBatch,
+  VlaVlmOverlayPayload,
   VoxelChunkDelta
 } from './types'
 
@@ -24,11 +28,25 @@ export interface SourceSelectRequest {
   source_id: string
   url?: string
   mcap_path?: string
+  dataset_id?: string
+  path?: string
 }
 
 export interface SimpleCarProxyOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   keepalive?: boolean
+}
+
+export interface DatasetListResponse {
+  ok: boolean
+  dir: string
+  datasets: OpenDatasetSummary[]
+}
+
+export interface DatasetUploadResponse {
+  ok: boolean
+  dataset?: OpenDatasetSummary
+  error?: string
 }
 
 export const DEFAULT_EXTRINSICS: ExtrinsicsConfig = {
@@ -51,12 +69,34 @@ const MAGIC_S = 0x53
 const MAGIC_B = 0x42
 const MAGIC_1 = 0x31
 
-const MSG_VOXEL_CHUNK_DELTA = 0x01
-const MSG_LIVE_SCAN_POINTS = 0x02
-const MSG_TF_BATCH = 0x03
-const MSG_POSE_GRAPH = 0x04
-const MSG_CAMERA_RGB24 = 0x05
-const MSG_TELEMETRY_TIMELINE = 0x06
+export const MSG_VOXEL_CHUNK_DELTA = 0x01
+export const MSG_LIVE_SCAN_POINTS = 0x02
+export const MSG_TF_BATCH = 0x03
+export const MSG_POSE_GRAPH = 0x04
+export const MSG_CAMERA_RGB24 = 0x05
+export const MSG_TELEMETRY_TIMELINE = 0x06
+export const MSG_VLA_VLM_OVERLAY = 0x07
+
+function createEmptyRsbStats(): Record<number, { count: number; bytes: number }> {
+  return {
+    [MSG_VOXEL_CHUNK_DELTA]: { count: 0, bytes: 0 },
+    [MSG_LIVE_SCAN_POINTS]: { count: 0, bytes: 0 },
+    [MSG_TF_BATCH]: { count: 0, bytes: 0 },
+    [MSG_POSE_GRAPH]: { count: 0, bytes: 0 },
+    [MSG_CAMERA_RGB24]: { count: 0, bytes: 0 },
+    [MSG_TELEMETRY_TIMELINE]: { count: 0, bytes: 0 },
+    [MSG_VLA_VLM_OVERLAY]: { count: 0, bytes: 0 }
+  }
+}
+
+function formatNowTs(): string {
+  const d = new Date()
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const ss = String(d.getSeconds()).padStart(2, '0')
+  const ms = String(d.getMilliseconds()).padStart(3, '0')
+  return `${hh}:${mm}:${ss}.${ms}`
+}
 
 class StudioBinaryClient {
   readonly connected: Ref<boolean> = ref(false)
@@ -67,8 +107,16 @@ class StudioBinaryClient {
   readonly latestCamera: ShallowRef<CameraRgbFrame | null> = shallowRef(null)
   readonly latestScan: ShallowRef<LiveScanFrame | null> = shallowRef(null)
   readonly latestTf: Ref<TfBatch | null> = ref(null)
+  readonly latestVla: Ref<VlaVlmOverlayPayload | null> = ref(null)
   readonly extrinsics: Ref<ExtrinsicsConfig> = ref({ ...DEFAULT_EXTRINSICS })
   readonly selectedKeyframeId: Ref<number | null> = ref(null)
+  readonly rsbStats: Ref<Record<number, { count: number; bytes: number }>> = ref(
+    createEmptyRsbStats()
+  )
+  readonly diyAlerts: Ref<DiyAlertEntry[]> = ref([])
+
+  /** Set by Viewport3DPanel on mount so DevInspectorPanel can trigger 1-click PNG capture */
+  viewportSnapshotCallback: (() => string | null) | null = null
 
   private ws: WebSocket | null = null
   private shouldReconnect = false
@@ -76,6 +124,9 @@ class StudioBinaryClient {
   private reconnectTimer: number | null = null
   private bwTimer: number | null = null
   private bytesInWindow = 0
+  private readonly rsbStatsAcc: Record<number, { count: number; bytes: number }> =
+    createEmptyRsbStats()
+  private lastStatsFlushMs = 0
   private readonly decoder = new TextDecoder('utf-8')
   private readonly listeners: {
     [K in keyof StudioStreamEvents]: Set<EventHandler<K>>
@@ -86,6 +137,7 @@ class StudioBinaryClient {
     poseGraph: new Set(),
     cameraFrame: new Set(),
     telemetry: new Set(),
+    vlaOverlay: new Set(),
     connected: new Set()
   }
 
@@ -94,6 +146,30 @@ class StudioBinaryClient {
     return () => {
       this.listeners[event].delete(fn)
     }
+  }
+
+  pushDiyAlert(level: 'info' | 'warn' | 'error', source: string, msg: string): void {
+    const entry: DiyAlertEntry = {
+      ts: formatNowTs(),
+      level,
+      source,
+      msg
+    }
+    const next = [...this.diyAlerts.value, entry]
+    this.diyAlerts.value = next.length > 120 ? next.slice(next.length - 120) : next
+  }
+
+  clearDiyAlerts(): void {
+    this.diyAlerts.value = []
+  }
+
+  resetRsbStats(): void {
+    const empty = createEmptyRsbStats()
+    for (const key of Object.keys(this.rsbStatsAcc)) {
+      delete this.rsbStatsAcc[Number(key)]
+    }
+    Object.assign(this.rsbStatsAcc, empty)
+    this.rsbStats.value = createEmptyRsbStats()
   }
 
   private emit<K extends keyof StudioStreamEvents>(event: K, payload: StudioStreamEvents[K]): void {
@@ -105,6 +181,27 @@ class StudioBinaryClient {
       } catch (err) {
         console.error(`[StudioStream] listener error on "${event}":`, err)
       }
+    }
+  }
+
+  private recordRsbStat(msgType: number, byteLength: number): void {
+    const cur = this.rsbStatsAcc[msgType]
+    const isFirstForType = !cur || cur.count === 0
+    if (cur) {
+      cur.count += 1
+      cur.bytes += byteLength
+    } else {
+      this.rsbStatsAcc[msgType] = { count: 1, bytes: byteLength }
+    }
+
+    const now = performance.now()
+    if (isFirstForType || now - this.lastStatsFlushMs >= 300) {
+      this.lastStatsFlushMs = now
+      const snapshot: Record<number, { count: number; bytes: number }> = {}
+      for (const [k, v] of Object.entries(this.rsbStatsAcc)) {
+        snapshot[Number(k)] = { count: v.count, bytes: v.bytes }
+      }
+      this.rsbStats.value = snapshot
     }
   }
 
@@ -242,6 +339,8 @@ class StudioBinaryClient {
     const timestampNs = Number(view.getBigUint64(8, true))
     const seq = view.getUint32(16, true)
 
+    this.recordRsbStat(msgType, buf.byteLength)
+
     switch (msgType) {
       case MSG_VOXEL_CHUNK_DELTA: {
         if (buf.byteLength < 32) return
@@ -358,6 +457,24 @@ class StudioBinaryClient {
         break
       }
 
+      case MSG_VLA_VLM_OVERLAY: {
+        const parsed = this.decodeJsonPayload<Partial<VlaVlmOverlayPayload>>(bytes, 20)
+        if (!parsed) return
+        const payload: VlaVlmOverlayPayload = {
+          timestampNs: typeof parsed.timestampNs === 'number' ? parsed.timestampNs : timestampNs,
+          prompt: typeof parsed.prompt === 'string' ? parsed.prompt : '',
+          policy_name: typeof parsed.policy_name === 'string' ? parsed.policy_name : 'VLA-Policy',
+          vlm_latency_ms: typeof parsed.vlm_latency_ms === 'number' ? parsed.vlm_latency_ms : 0,
+          vla_latency_ms: typeof parsed.vla_latency_ms === 'number' ? parsed.vla_latency_ms : 0,
+          detections_2d: Array.isArray(parsed.detections_2d) ? parsed.detections_2d : [],
+          bboxes_3d: Array.isArray(parsed.bboxes_3d) ? parsed.bboxes_3d : [],
+          action_chunk: Array.isArray(parsed.action_chunk) ? parsed.action_chunk : []
+        }
+        this.latestVla.value = payload
+        this.emit('vlaOverlay', payload)
+        break
+      }
+
       default:
         break
     }
@@ -428,6 +545,65 @@ class StudioBinaryClient {
     if (Array.isArray(res)) return res
     if (res && Array.isArray(res.files)) return res.files
     return []
+  }
+
+  async fetchDatasets(): Promise<DatasetListResponse> {
+    const res = await this.requestJson<Partial<DatasetListResponse>>('/api/datasets/list')
+    if (res && Array.isArray(res.datasets)) {
+      return {
+        ok: Boolean(res.ok ?? true),
+        dir: typeof res.dir === 'string' ? res.dir : '',
+        datasets: res.datasets
+      }
+    }
+    return { ok: false, dir: '', datasets: [] }
+  }
+
+  async uploadDataset(file: File): Promise<DatasetUploadResponse> {
+    try {
+      const body = await file.arrayBuffer()
+      const url = `/api/datasets/upload?filename=${encodeURIComponent(file.name)}`
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body
+      })
+      const text = await resp.text()
+      if (!text) {
+        return resp.ok
+          ? { ok: true }
+          : { ok: false, error: `上传失败 (HTTP ${resp.status})` }
+      }
+      const parsed = JSON.parse(text) as Partial<DatasetUploadResponse>
+      return {
+        ok: Boolean(parsed.ok && resp.ok),
+        dataset: parsed.dataset,
+        error: parsed.error ?? (!resp.ok ? `上传失败 (HTTP ${resp.status})` : undefined)
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '网络请求失败'
+      }
+    }
+  }
+
+  async setVlaPrompt(prompt: string): Promise<Record<string, unknown> | null> {
+    return this.requestJson<Record<string, unknown>>('/api/vla/prompt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt })
+    })
+  }
+
+  async fetchDebugStats(): Promise<DebugStatsPayload | null> {
+    return this.requestJson<DebugStatsPayload>('/api/debug/stats')
+  }
+
+  async requestRehydrate(): Promise<void> {
+    await this.requestJson<Record<string, unknown>>('/api/ws/rehydrate', {
+      method: 'POST'
+    })
   }
 
   async proxySimpleCar(

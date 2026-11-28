@@ -198,6 +198,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { studioStream } from '@/sdk/binaryClient'
 import { pluginRegistry } from '@/sdk/registry'
 import {
   StudioSceneEngine,
@@ -259,7 +260,8 @@ const quickLayers: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'layer-pose-graph', label: '位姿图' },
   { id: 'layer-covariance', label: '协方差' },
   { id: 'layer-truth-heatmap', label: '真值误差' },
-  { id: 'layer-vehicle-tf', label: '车体TF' }
+  { id: 'layer-vehicle-tf', label: '车体TF' },
+  { id: 'layer-vla-overlay', label: 'VLA' }
 ]
 
 let downX = 0
@@ -360,6 +362,8 @@ function formatSigned(v: number): string {
   return `${sign}${v.toFixed(2)}`
 }
 
+const snapshotFn = (): string | null => engine?.capturePngDataUrl() ?? null
+
 onMounted(() => {
   if (!canvasMountRef.value) return
   engine = new StudioSceneEngine(canvasMountRef.value, {
@@ -380,9 +384,13 @@ onMounted(() => {
   if (zSliceEnabled.value) {
     engine.setClipZ(zSliceMin.value, zSliceMax.value)
   }
+  studioStream.viewportSnapshotCallback = snapshotFn
 })
 
 onBeforeUnmount(() => {
+  if (studioStream.viewportSnapshotCallback === snapshotFn) {
+    studioStream.viewportSnapshotCallback = null
+  }
   engine?.dispose()
   engine = null
 })

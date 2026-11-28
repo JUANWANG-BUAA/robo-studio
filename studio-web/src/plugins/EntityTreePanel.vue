@@ -9,7 +9,8 @@ const DEFAULT_ENTITIES: EntitySummary[] = [
   { path: '/lidar/scan', kind: 'PointCloud', rate_hz: 0, count: 0 },
   { path: '/camera/rgb', kind: 'ImageRGB24', rate_hz: 0, count: 0 },
   { path: '/slam/pose_graph', kind: 'PoseGraph', rate_hz: 0, count: 0 },
-  { path: '/tf', kind: 'TransformTree', rate_hz: 0, count: 0 }
+  { path: '/tf', kind: 'TransformTree', rate_hz: 0, count: 0 },
+  { path: '/vla/plan_and_semantics', kind: 'VlaVlmOverlay', rate_hz: 0, count: 0 }
 ]
 
 const telemetry = computed(() => studioStream.latestTelemetry.value)
@@ -48,6 +49,11 @@ const entityList = computed<EntitySummary[]>(() => {
   if (tf) {
     const tfEnt = byPath.get('/tf')
     if (tfEnt) tfEnt.count = tf.transforms.length
+  }
+  const vla = studioStream.latestVla.value
+  if (vla) {
+    const vlaEnt = byPath.get('/vla/plan_and_semantics')
+    if (vlaEnt) vlaEnt.count = vla.bboxes_3d.length + vla.action_chunk.length
   }
 
   for (const ent of fromStream) {

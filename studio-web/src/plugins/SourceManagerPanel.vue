@@ -2,13 +2,25 @@
 import { computed, onMounted, ref } from 'vue'
 import { studioStream } from '../sdk/binaryClient'
 import { pluginRegistry } from '../sdk/registry'
-import type { McapFileSummary } from '../sdk/types'
+import type { McapFileSummary, OpenDatasetSummary } from '../sdk/types'
 
 const simpleCarWsUrl = ref('ws://127.0.0.1:8765')
 const mcapFiles = ref<McapFileSummary[]>([])
+const datasets = ref<OpenDatasetSummary[]>([])
+const datasetDir = ref('')
 const loadingMcap = ref(false)
+const loadingDatasets = ref(false)
 const switchingId = ref<string | null>(null)
+const activeDatasetId = ref<string | null>(null)
 const feedback = ref('')
+const feedbackError = ref(false)
+
+// Local upload state
+const fileInputRef = ref<HTMLInputElement | null>(null)
+const isDragging = ref(false)
+const uploading = ref(false)
+const uploadFeedback = ref('')
+const uploadError = ref(false)
 
 const activeSourceId = computed(() => studioStream.latestTelemetry.value?.source_id ?? 'slam_demo')
 
@@ -16,6 +28,31 @@ function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${bytes} B`
+}
+
+function formatPointsOrFrames(ds: OpenDatasetSummary): string {
+  const n = ds.points_or_frames
+  if (!n || n <= 0) return ''
+  const unit = ds.category === 'pointcloud' ? 'pts' : ds.category === 'trajectory' ? 'poses' : 'msgs'
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k ${unit}`
+  return `${n} ${unit}`
+}
+
+function formatBadgeClass(ds: OpenDatasetSummary): string {
+  if (ds.category === 'pointcloud') return 'rs-badge--blue'
+  if (ds.category === 'trajectory') return 'rs-badge--ok'
+  return 'rs-badge--warn'
+}
+
+async function refreshDatasets(): Promise<void> {
+  loadingDatasets.value = true
+  try {
+    const res = await studioStream.fetchDatasets()
+    datasets.value = res.datasets
+    datasetDir.value = res.dir
+  } finally {
+    loadingDatasets.value = false
+  }
 }
 
 async function refreshMcap(): Promise<void> {
@@ -27,33 +64,190 @@ async function refreshMcap(): Promise<void> {
   }
 }
 
-async function activateSource(sourceId: string, extra?: { url?: string; mcap_path?: string }): Promise<void> {
-  switchingId.value = sourceId
+async function activateSource(
+  sourceId: string,
+  extra?: { url?: string; mcap_path?: string; dataset_id?: string; path?: string }
+): Promise<void> {
+  switchingId.value = extra?.dataset_id ? `ds:${extra.dataset_id}` : sourceId
   feedback.value = ''
+  feedbackError.value = false
   try {
     const res = await studioStream.selectSource({
       source_id: sourceId,
       ...extra
     })
-    feedback.value = res ? `已切换至 ${sourceId}` : `已发送切换请求：${sourceId}`
+    if (sourceId === 'open_dataset' && extra?.dataset_id) {
+      activeDatasetId.value = extra.dataset_id
+      feedback.value = res ? `已加载数据集 ${extra.dataset_id}` : `已请求加载 ${extra.dataset_id}`
+    } else {
+      activeDatasetId.value = null
+      feedback.value = res ? `已切换至 ${sourceId}` : `已发送切换请求：${sourceId}`
+    }
   } finally {
     switchingId.value = null
   }
 }
 
+function triggerFilePicker(): void {
+  fileInputRef.value?.click()
+}
+
+async function handleUploadFile(file: File | undefined): Promise<void> {
+  if (!file) return
+  uploading.value = true
+  uploadFeedback.value = `正在上传 ${file.name} (${formatBytes(file.size)})...`
+  uploadError.value = false
+  try {
+    const res = await studioStream.uploadDataset(file)
+    if (!res.ok) {
+      uploadError.value = true
+      uploadFeedback.value = res.error ?? '上传失败，请检查文件格式'
+      return
+    }
+    uploadFeedback.value = `上传成功：${res.dataset?.name ?? file.name}`
+    await refreshDatasets()
+    if (res.dataset) {
+      await activateSource('open_dataset', {
+        dataset_id: res.dataset.id,
+        path: res.dataset.path
+      })
+    }
+  } finally {
+    uploading.value = false
+  }
+}
+
+function onFileInputChange(evt: Event): void {
+  const input = evt.target as HTMLInputElement
+  const file = input.files?.[0]
+  void handleUploadFile(file)
+  input.value = ''
+}
+
+function onDragOver(): void {
+  isDragging.value = true
+}
+
+function onDragLeave(): void {
+  isDragging.value = false
+}
+
+function onDrop(evt: DragEvent): void {
+  isDragging.value = false
+  const file = evt.dataTransfer?.files?.[0]
+  void handleUploadFile(file)
+}
+
 onMounted(() => {
-  void refreshMcap()
+  void Promise.all([refreshDatasets(), refreshMcap()])
 })
 </script>
 
 <template>
   <div class="source-panel">
     <div class="source-head">
-      <span class="rs-section-label">数据源与协议适配</span>
-      <span v-if="feedback" class="source-feedback">{{ feedback }}</span>
+      <span class="rs-section-label">数据源与开源数据集</span>
+      <span v-if="feedback" class="source-feedback" :class="{ 'is-error': feedbackError }">
+        {{ feedback }}
+      </span>
     </div>
 
-    <!-- 1. SLAM Benchmark Demo -->
+    <!-- 1. Open Datasets Benchmark Section (Prominent) -->
+    <article
+      class="source-card"
+      :class="{ 'is-active': activeSourceId === 'open_dataset' }"
+    >
+      <div class="card-top">
+        <div class="card-title-row">
+          <span class="card-title">开源数据集实测区</span>
+          <div class="title-tools">
+            <span v-if="activeSourceId === 'open_dataset'" class="rs-badge rs-badge--ok">
+              实测中
+            </span>
+            <button
+              type="button"
+              class="rs-btn rs-btn--ghost btn-compact"
+              :disabled="loadingDatasets"
+              @click="refreshDatasets"
+            >
+              {{ loadingDatasets ? '扫描中...' : '刷新' }}
+            </button>
+          </div>
+        </div>
+        <p class="card-desc">
+          一键加载标准开源点云与轨迹数据（PCD-LZF / KITTI-SE3 / TUM-6DoF / MCAP），即时接入 3D 视口与精度审计。
+        </p>
+      </div>
+
+      <div v-if="datasets.length === 0" class="mcap-empty">
+        {{ loadingDatasets ? '正在扫描后端数据集目录...' : '暂无已发现数据集（点击刷新请求 /api/datasets/list）。' }}
+      </div>
+
+      <div v-else class="dataset-list">
+        <div
+          v-for="ds in datasets"
+          :key="ds.id"
+          class="dataset-item"
+          :class="{ 'is-selected': activeSourceId === 'open_dataset' && activeDatasetId === ds.id }"
+        >
+          <div class="dataset-top">
+            <span class="dataset-name rs-mono" :title="ds.path">{{ ds.name }}</span>
+            <span class="rs-badge" :class="formatBadgeClass(ds)">{{ ds.format }}</span>
+          </div>
+          <div class="dataset-meta rs-mono">
+            <span>{{ formatBytes(ds.size_bytes) }}</span>
+            <span v-if="formatPointsOrFrames(ds)">{{ formatPointsOrFrames(ds) }}</span>
+            <span v-if="ds.gt_path" class="gt-tag">含 GT</span>
+          </div>
+          <div v-if="ds.summary_text" class="dataset-summary">{{ ds.summary_text }}</div>
+          <div class="dataset-foot">
+            <span class="dataset-cat rs-mono">{{ ds.category }}</span>
+            <button
+              type="button"
+              class="rs-btn rs-btn--primary btn-compact"
+              :disabled="switchingId === `ds:${ds.id}`"
+              @click="activateSource('open_dataset', { dataset_id: ds.id, path: ds.path })"
+            >
+              {{ switchingId === `ds:${ds.id}` ? '加载中...' : '加载' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Drag & Drop / Local File Upload Zone -->
+      <div
+        class="upload-dropzone"
+        :class="{ 'is-dragging': isDragging, 'is-uploading': uploading }"
+        role="button"
+        tabindex="0"
+        @click="triggerFilePicker"
+        @keydown.enter.prevent="triggerFilePicker"
+        @dragover.prevent="onDragOver"
+        @dragleave.prevent="onDragLeave"
+        @drop.prevent="onDrop"
+      >
+        <input
+          ref="fileInputRef"
+          type="file"
+          class="hidden-file-input"
+          accept=".pcd,.ply,.bin,.txt,.mcap"
+          @change="onFileInputChange"
+        />
+        <span class="drop-title">
+          {{ uploading ? '正在上传并解析本地数据...' : '拖拽或点击上传本地数据集' }}
+        </span>
+        <span class="drop-formats rs-mono">.pcd / .ply / .bin / .txt / .mcap</span>
+        <span
+          v-if="uploadFeedback"
+          class="drop-status"
+          :class="{ 'is-error': uploadError }"
+        >
+          {{ uploadFeedback }}
+        </span>
+      </div>
+    </article>
+
+    <!-- 2. SLAM Benchmark Demo -->
     <article
       class="source-card"
       :class="{ 'is-active': activeSourceId === 'slam_demo' }"
@@ -68,7 +262,7 @@ onMounted(() => {
             {{ activeSourceId === 'slam_demo' ? '运行中' : 'DEMO' }}
           </span>
         </div>
-        <p class="card-desc">高密度 3D 园区体素建图 + 回环闭合检测 + 雷视融合外参对齐流。</p>
+        <p class="card-desc">高密度 3D 园区体素建图 + 回环闭合 + VLA 规划轨迹 + 雷视融合外参流。</p>
       </div>
       <div class="card-actions">
         <span class="rs-mono card-proto">RSB1 / Internal</span>
@@ -83,7 +277,7 @@ onMounted(() => {
       </div>
     </article>
 
-    <!-- 2. SimpleCar-RS Live Foxglove -->
+    <!-- 3. SimpleCar-RS Live Foxglove -->
     <article
       class="source-card"
       :class="{ 'is-active': activeSourceId === 'foxglove_simplecar' }"
@@ -118,7 +312,7 @@ onMounted(() => {
       </div>
     </article>
 
-    <!-- 3. MCAP Offline Replay -->
+    <!-- 4. MCAP Offline Replay -->
     <article
       class="source-card"
       :class="{ 'is-active': activeSourceId === 'mcap_replay' }"
@@ -128,7 +322,7 @@ onMounted(() => {
           <span class="card-title">MCAP 离线时间旅行回放</span>
           <button
             type="button"
-            class="rs-btn rs-btn--ghost"
+            class="rs-btn rs-btn--ghost btn-compact"
             :disabled="loadingMcap"
             @click="refreshMcap"
           >
@@ -172,7 +366,7 @@ onMounted(() => {
       </div>
     </article>
 
-    <!-- 4. Protocol SDK Preview -->
+    <!-- 5. Protocol SDK Preview -->
     <article class="source-card source-card--sdk">
       <div class="card-top">
         <div class="card-title-row">
@@ -219,6 +413,10 @@ onMounted(() => {
 .source-feedback {
   font-size: 11px;
   color: var(--signal-ok);
+
+  &.is-error {
+    color: var(--signal-danger);
+  }
 }
 
 .source-card {
@@ -249,7 +447,19 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+}
+
+.title-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn-compact {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10px;
 }
 
 .card-title {
@@ -262,6 +472,125 @@ onMounted(() => {
   margin: 0;
   font-size: 11px;
   color: var(--text-soft);
+}
+
+.dataset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dataset-item {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+
+  &.is-selected {
+    border-color: var(--signal-blue);
+    background: var(--surface-active);
+  }
+}
+
+.dataset-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dataset-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dataset-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.gt-tag {
+  color: var(--signal-ok);
+}
+
+.dataset-summary {
+  font-size: 10px;
+  color: var(--text-soft);
+  line-height: 1.35;
+}
+
+.dataset-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dataset-cat {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.upload-dropzone {
+  padding: 10px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px dashed var(--line-strong);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+
+  &:hover,
+  &.is-dragging {
+    border-color: var(--signal-blue);
+    background: var(--surface-active);
+  }
+
+  &.is-uploading {
+    opacity: 0.75;
+    cursor: wait;
+  }
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.drop-title {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.drop-formats {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.drop-status {
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--signal-ok);
+
+  &.is-error {
+    color: var(--signal-danger);
+  }
 }
 
 .card-actions {
