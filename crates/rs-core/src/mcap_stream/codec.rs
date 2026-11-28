@@ -148,10 +148,10 @@ pub(super) fn scan_data_section_headers(
                     .map_err(|e| format!("read chunk compression: {e}"))?;
                 let compression = String::from_utf8(comp_bytes)
                     .map_err(|e| format!("invalid chunk compression UTF-8: {e}"))?;
-                let mut comp_size_buf = [0u8; 4];
+                let mut comp_size_buf = [0u8; 8];
                 file.read_exact(&mut comp_size_buf)
                     .map_err(|e| format!("read chunk compressed_size: {e}"))?;
-                let compressed_size = u32::from_le_bytes(comp_size_buf) as u64;
+                let compressed_size = u64::from_le_bytes(comp_size_buf);
                 chunks.push(ChunkIndexEntry {
                     message_start_time,
                     message_end_time,
@@ -212,7 +212,7 @@ pub(super) fn decode_chunk_record(
     let uncomp_size = read_u64(payload, &mut cur)?;
     let _crc = read_u32(payload, &mut cur)?;
     let compression = read_string(payload, &mut cur)?;
-    let records = read_bytes(payload, &mut cur)?;
+    let records = read_chunk_records_slice(payload, &mut cur)?;
 
     if compression.is_empty() || compression.eq_ignore_ascii_case("none") {
         parse_inner_records(records, schemas, channels, messages)
@@ -346,6 +346,34 @@ fn read_u64(s: &[u8], cur: &mut usize) -> Result<u64, String> {
     let v = u64::from_le_bytes(s[*cur..*cur + 8].try_into().unwrap());
     *cur += 8;
     Ok(v)
+}
+
+fn read_chunk_records_slice<'a>(s: &'a [u8], cur: &mut usize) -> Result<&'a [u8], String> {
+    if *cur + 8 <= s.len() {
+        let len64 = u64::from_le_bytes(s[*cur..*cur + 8].try_into().unwrap()) as usize;
+        if *cur + 8 + len64 == s.len() {
+            *cur += 8;
+            let out = &s[*cur..*cur + len64];
+            *cur += len64;
+            return Ok(out);
+        }
+    }
+    if *cur + 4 <= s.len() {
+        let len32 = u32::from_le_bytes(s[*cur..*cur + 4].try_into().unwrap()) as usize;
+        if *cur + 4 + len32 == s.len() {
+            *cur += 4;
+            let out = &s[*cur..*cur + len32];
+            *cur += len32;
+            return Ok(out);
+        }
+    }
+    let len64 = read_u64(s, cur)? as usize;
+    if *cur + len64 > s.len() {
+        return Err("truncated MCAP chunk records".to_string());
+    }
+    let out = &s[*cur..*cur + len64];
+    *cur += len64;
+    Ok(out)
 }
 
 fn read_bytes<'a>(s: &'a [u8], cur: &mut usize) -> Result<&'a [u8], String> {

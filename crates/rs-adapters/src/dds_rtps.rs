@@ -903,13 +903,29 @@ impl DdsRtpsService {
 
     fn bind_rtps_socket(domain_id: u16) -> Option<(UdpSocket, SocketAddr, bool)> {
         let port = rtps_spdp_multicast_port(domain_id);
-        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
-            if sock
-                .join_multicast_v4(&DDS_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED)
-                .is_ok()
+        if let Ok(s2) = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        ) {
+            // OMG RTPS SPDP multicast discovery requires SO_REUSEADDR (+ SO_REUSEPORT on Unix)
+            // so RoboStudio coexists peacefully with local FastDDS & CycloneDDS ROS 2 nodes.
+            let _ = s2.set_reuse_address(true);
+            #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
             {
-                if let Ok(addr) = sock.local_addr() {
-                    return Some((sock, addr, true));
+                let _ = s2.set_reuse_port(true);
+            }
+            let bind_sa: SocketAddr = (Ipv4Addr::UNSPECIFIED, port).into();
+            if s2.bind(&bind_sa.into()).is_ok() {
+                let sock: UdpSocket = s2.into();
+                let _ = sock.set_multicast_loop_v4(true);
+                if sock
+                    .join_multicast_v4(&DDS_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED)
+                    .is_ok()
+                {
+                    if let Ok(addr) = sock.local_addr() {
+                        return Some((sock, addr, true));
+                    }
                 }
             }
         }

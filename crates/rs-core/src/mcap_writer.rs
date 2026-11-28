@@ -207,7 +207,9 @@ impl McapWriter {
         payload.extend_from_slice(&(uncompressed_records.len() as u64).to_le_bytes());
         payload.extend_from_slice(&uncomp_crc.to_le_bytes());
         push_string(&mut payload, compression);
-        push_bytes(&mut payload, compressed_payload);
+        // Per MCAP v0 spec (§Chunk, op=0x06), `records` is prefixed by a 64-bit length (`u64 LE`).
+        payload.extend_from_slice(&(compressed_payload.len() as u64).to_le_bytes());
+        payload.extend_from_slice(compressed_payload);
 
         let mut rec = Vec::with_capacity(9 + payload.len());
         push_record(&mut rec, OP_CHUNK, &payload);

@@ -470,6 +470,12 @@ pub(crate) fn apply_adapter_event(
             store.telemetry = payload;
         }
         AdapterEvent::VlaVlmOverlay { timestamp_ns, payload } => {
+            if store
+                .vla_external_override_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                return;
+            }
             let seq = store.next_seq();
             frames.push(encode_vla_vlm_overlay(timestamp_ns, seq, &payload));
             push_json_episode(store, timestamp_ns, "/vla/action_chunk", "robostudio.VlaVlmOverlay", &payload);

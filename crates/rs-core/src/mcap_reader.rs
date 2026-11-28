@@ -346,16 +346,16 @@ fn parse_records(
                 });
             }
             OP_CHUNK => {
-                // Chunk layout:
+                // Chunk layout (MCAP v0 spec):
                 // message_start_time: u64, message_end_time: u64, uncompressed_size: u64,
-                // uncompressed_crc: u32, compression: string, records: bytes
+                // uncompressed_crc: u32, compression: string, records_len: u64, records: [u8]
                 let mut cur = 0usize;
                 let _msg_start = read_u64_le(payload, &mut cur)?;
                 let _msg_end = read_u64_le(payload, &mut cur)?;
                 let uncomp_size = read_u64_le(payload, &mut cur)?;
                 let _uncomp_crc = read_u32_le(payload, &mut cur)?;
                 let compression = read_string(payload, &mut cur)?;
-                let records = read_bytes(payload, &mut cur)?;
+                let records = read_chunk_records_slice(payload, &mut cur)?;
                 if compression.is_empty() || compression.eq_ignore_ascii_case("none") {
                     parse_records(
                         records,
@@ -470,6 +470,34 @@ fn read_u64_le(slice: &[u8], offset: &mut usize) -> Result<u64, String> {
     ]);
     *offset += 8;
     Ok(v)
+}
+
+fn read_chunk_records_slice<'a>(slice: &'a [u8], offset: &mut usize) -> Result<&'a [u8], String> {
+    if *offset + 8 <= slice.len() {
+        let len64 = u64::from_le_bytes(slice[*offset..*offset + 8].try_into().unwrap()) as usize;
+        if *offset + 8 + len64 == slice.len() {
+            *offset += 8;
+            let s = &slice[*offset..*offset + len64];
+            *offset += len64;
+            return Ok(s);
+        }
+    }
+    if *offset + 4 <= slice.len() {
+        let len32 = u32::from_le_bytes(slice[*offset..*offset + 4].try_into().unwrap()) as usize;
+        if *offset + 4 + len32 == slice.len() {
+            *offset += 4;
+            let s = &slice[*offset..*offset + len32];
+            *offset += len32;
+            return Ok(s);
+        }
+    }
+    let len64 = read_u64_le(slice, offset)? as usize;
+    if *offset + len64 > slice.len() {
+        return Err(format!("truncated MCAP chunk records ({len64} bytes)"));
+    }
+    let s = &slice[*offset..*offset + len64];
+    *offset += len64;
+    Ok(s)
 }
 
 fn read_bytes<'a>(slice: &'a [u8], offset: &mut usize) -> Result<&'a [u8], String> {

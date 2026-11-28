@@ -362,6 +362,8 @@ pub(crate) fn handle_ingest_vla(stream: &mut TcpStream, body: &[u8], app: &Arc<A
         let seq = rt.store.next_seq();
         let bin = encode_vla_vlm_overlay(ts_ns, seq, &payload);
         rt.store.latest_vla = Some((ts_ns, payload));
+        rt.store.vla_external_override_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
         bin
     };
 

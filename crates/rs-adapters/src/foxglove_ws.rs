@@ -13,12 +13,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use rs_core::cdr::{
+    decode_compressed_image_cdr, decode_joint_state_cdr, decode_laserscan_cdr, decode_odometry_cdr,
+    decode_pointcloud2_cdr, decode_tf_message_cdr,
+};
 use rs_core::mcap_reader::{decode_foxglove_pointcloud_json, decode_foxglove_raw_image_json};
 use rs_core::slam::{PoseGraph, PoseGraphEdge, PoseGraphNode, PoseGraphStats};
 use rs_core::tf::{quat_to_euler_zyx, TfTree, TransformSe3};
 use rs_core::voxel::VoxelHashMap;
 use rs_core::wire::{
-    default_entities, TelemetryTimelinePayload, TfBatchPayload, TfTransformWire,
+    default_entities, TelemetryTimelinePayload, TfBatchPayload, TfTransformWire, VIDEO_CODEC_JPEG,
 };
 use rs_core::ws_codec::{
     compute_websocket_accept, read_ws_frame, write_ws_masked_frame, WS_OP_BINARY, WS_OP_CLOSE,
@@ -27,7 +31,7 @@ use rs_core::ws_codec::{
 
 use crate::traits::{AdapterEvent, DataSourceAdapter, TimelineCommand};
 
-const FOXGLOVE_SUBPROTOCOL: &str = "foxglove.websocket.v1";
+const FOXGLOVE_SUBPROTOCOL: &str = "foxglove.sdk.v1, foxglove.websocket.v1";
 const MAX_WS_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -177,8 +181,8 @@ fn client_loop(url: &str, shared: Arc<SharedState>) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
-        // RFC 6455 Upgrade Handshake
-        let key = "Um9ib1N0dWRpb0ZveGdsb3Zl"; // 16-byte base64 key
+        // RFC 6455 §4.1 requires a base64-encoded 16-byte nonce (24 chars ending with "==")
+        let key = "Um9ib1N0dWRpb0ZveEd2MQ=="; // 16 bytes: "RoboStudioFoxGv1"
         let expected_accept = compute_websocket_accept(key);
         let handshake = format!(
             "GET {path} HTTP/1.1\r\n\
@@ -200,7 +204,8 @@ fn client_loop(url: &str, shared: Arc<SharedState>) {
         }
 
         shared.connected.store(true, Ordering::Release);
-        let mut sub_to_topic: HashMap<u32, String> = HashMap::new();
+        // sub_id -> (topic, encoding, schema_name)
+        let mut sub_to_channel: HashMap<u32, (String, String, String)> = HashMap::new();
         let mut next_sub_id: u32 = 1;
         let mut mask_counter: u32 = 0x51A3_9B01;
 
@@ -224,13 +229,40 @@ fn client_loop(url: &str, shared: Arc<SharedState>) {
                                         else {
                                             continue;
                                         };
-                                        if matches!(
+                                        let encoding = ch
+                                            .get("encoding")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("json")
+                                            .to_string();
+                                        let schema_name = ch
+                                            .get("schemaName")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let matches_topic = matches!(
                                             topic,
-                                            "/tf" | "/lidar/points" | "/camera/image" | "/gps/fix"
-                                        ) {
+                                            "/tf"
+                                                | "/lidar/points"
+                                                | "/scan"
+                                                | "/odom"
+                                                | "/joint_states"
+                                                | "/camera/image"
+                                                | "/gps/fix"
+                                        );
+                                        let matches_ros_cdr = encoding.eq_ignore_ascii_case("cdr")
+                                            && (schema_name.ends_with("PointCloud2")
+                                                || schema_name.ends_with("LaserScan")
+                                                || schema_name.ends_with("Odometry")
+                                                || schema_name.ends_with("TFMessage")
+                                                || schema_name.ends_with("JointState")
+                                                || schema_name.ends_with("CompressedImage"));
+                                        if matches_topic || matches_ros_cdr {
                                             let sub_id = next_sub_id;
                                             next_sub_id += 1;
-                                            sub_to_topic.insert(sub_id, topic.to_string());
+                                            sub_to_channel.insert(
+                                                sub_id,
+                                                (topic.to_string(), encoding, schema_name),
+                                            );
                                             subs.push(serde_json::json!({
                                                 "id": sub_id,
                                                 "channelId": ch_id,
@@ -275,18 +307,35 @@ fn client_loop(url: &str, shared: Arc<SharedState>) {
                                 frame.payload[12],
                             ]);
                             let body = &frame.payload[13..];
-                            if let Some(topic) = sub_to_topic.get(&sub_id) {
-                                handle_foxglove_message(
-                                    topic,
-                                    ts_ns,
-                                    body,
-                                    &mut voxel_map,
-                                    &mut tf_tree,
-                                    &mut pose_nodes,
-                                    &mut pose_edges,
-                                    &mut cam_seq,
-                                    &shared,
-                                );
+                            if let Some((topic, encoding, schema_name)) =
+                                sub_to_channel.get(&sub_id)
+                            {
+                                if encoding.eq_ignore_ascii_case("cdr") {
+                                    handle_foxglove_cdr_message(
+                                        topic,
+                                        schema_name,
+                                        ts_ns,
+                                        body,
+                                        &mut voxel_map,
+                                        &mut tf_tree,
+                                        &mut pose_nodes,
+                                        &mut pose_edges,
+                                        &mut cam_seq,
+                                        &shared,
+                                    );
+                                } else {
+                                    handle_foxglove_message(
+                                        topic,
+                                        ts_ns,
+                                        body,
+                                        &mut voxel_map,
+                                        &mut tf_tree,
+                                        &mut pose_nodes,
+                                        &mut pose_edges,
+                                        &mut cam_seq,
+                                        &shared,
+                                    );
+                                }
                             }
                         }
                     }
@@ -347,6 +396,166 @@ fn read_upgrade_response(stream: &mut TcpStream, expected_accept: &str) -> bool 
         }
     }
     false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_foxglove_cdr_message(
+    topic: &str,
+    schema_name: &str,
+    ts_ns: u64,
+    body: &[u8],
+    voxel_map: &mut VoxelHashMap,
+    tf_tree: &mut TfTree,
+    pose_nodes: &mut Vec<PoseGraphNode>,
+    pose_edges: &mut Vec<PoseGraphEdge>,
+    cam_seq: &mut u32,
+    shared: &Arc<SharedState>,
+) {
+    let now_ns = if ts_ns > 0 {
+        ts_ns
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    };
+    let mut events = Vec::new();
+
+    if schema_name.ends_with("PointCloud2") || topic == "/lidar/points" {
+        if let Ok(points) = decode_pointcloud2_cdr(body) {
+            let t_world_base = tf_tree
+                .lookup("map", "base_link")
+                .or_else(|| tf_tree.lookup("world", "base_link"))
+                .unwrap_or_else(TransformSe3::identity);
+            let world_pts: Vec<[f32; 4]> = points
+                .iter()
+                .map(|p| {
+                    let w = t_world_base.transform_point([p[0], p[1], p[2]]);
+                    [w[0], w[1], w[2], p[3]]
+                })
+                .collect();
+            let delta = voxel_map.insert_points(&world_pts);
+            if !delta.is_empty() {
+                events.push(AdapterEvent::VoxelChunkDelta {
+                    timestamp_ns: now_ns,
+                    reset_map: false,
+                    voxel_size_mm: voxel_map.voxel_size_mm(),
+                    points: delta,
+                });
+            }
+            events.push(AdapterEvent::LiveScanPoints {
+                timestamp_ns: now_ns,
+                frame_mode: 1,
+                points,
+            });
+            let mut tel = shared.telemetry.lock().unwrap();
+            tel.cursor_ns = now_ns;
+            tel.metrics.map_voxels = voxel_map.len() as u64;
+            if let Some(e) = tel.entities.iter_mut().find(|e| e.path == "/map/voxels") {
+                e.count = voxel_map.len() as u64;
+            }
+            if let Some(e) = tel.entities.iter_mut().find(|e| e.path == "/lidar/scan") {
+                e.count += 1;
+            }
+        }
+    } else if schema_name.ends_with("LaserScan") || topic == "/scan" {
+        if let Ok(points) = decode_laserscan_cdr(body) {
+            if !points.is_empty() {
+                events.push(AdapterEvent::LiveScanPoints {
+                    timestamp_ns: now_ns,
+                    frame_mode: 1,
+                    points,
+                });
+            }
+        }
+    } else if schema_name.ends_with("Odometry") || topic == "/odom" {
+        if let Ok((x, y, z, qx, qy, qz, qw)) = decode_odometry_cdr(body) {
+            let (_, _, yaw) = quat_to_euler_zyx([qx, qy, qz, qw]);
+            let id = pose_nodes.len() as u32;
+            pose_nodes.push(PoseGraphNode {
+                id,
+                ts_ns: now_ns,
+                x,
+                y,
+                z,
+                yaw,
+                cov: [0.05, 0.05, 0.02],
+                ate_m: 0.0,
+            });
+            if id > 0 {
+                pose_edges.push(PoseGraphEdge {
+                    from: id - 1,
+                    to: id,
+                    kind: "odom".to_string(),
+                    residual: 0.01,
+                });
+            }
+            if pose_nodes.len() > 250 {
+                pose_nodes.remove(0);
+            }
+            events.push(AdapterEvent::PoseGraph {
+                timestamp_ns: now_ns,
+                payload: PoseGraph {
+                    nodes: pose_nodes.clone(),
+                    edges: pose_edges.clone(),
+                    gt_path: Vec::new(),
+                    stats: PoseGraphStats {
+                        map_points: voxel_map.len() as u64,
+                        ..PoseGraphStats::default()
+                    },
+                },
+            });
+            let mut tel = shared.telemetry.lock().unwrap();
+            tel.cursor_ns = now_ns;
+            tel.metrics.odom_x = x;
+            tel.metrics.odom_y = y;
+            tel.metrics.odom_z = z;
+            tel.metrics.yaw_deg = yaw.to_degrees();
+        }
+    } else if schema_name.ends_with("TFMessage") || topic == "/tf" {
+        if let Ok(tf_batch) = decode_tf_message_cdr(body) {
+            for tr in &tf_batch.transforms {
+                let se3 = TransformSe3 {
+                    translation: tr.t,
+                    quat_xyzw: tr.q,
+                };
+                tf_tree.set_transform(tr.parent.clone(), tr.child.clone(), se3);
+            }
+            if !tf_batch.transforms.is_empty() {
+                events.push(AdapterEvent::TfBatch {
+                    timestamp_ns: now_ns,
+                    payload: tf_batch,
+                });
+            }
+        }
+    } else if schema_name.ends_with("JointState") || topic == "/joint_states" {
+        if let Ok(js) = decode_joint_state_cdr(body) {
+            events.push(AdapterEvent::JointStates {
+                timestamp_ns: now_ns,
+                payload: js,
+            });
+        }
+    } else if schema_name.ends_with("CompressedImage") {
+        if let Ok((_fmt, img_bytes)) = decode_compressed_image_cdr(body) {
+            *cam_seq = cam_seq.wrapping_add(1);
+            events.push(AdapterEvent::CompressedVideoFrame {
+                timestamp_ns: now_ns,
+                cam_id: 0,
+                codec: VIDEO_CODEC_JPEG,
+                raw_kb: 180,
+                width: 320,
+                height: 240,
+                frame_seq: *cam_seq,
+                data: img_bytes,
+            });
+        }
+    }
+
+    if !events.is_empty() {
+        if let Ok(mut q) = shared.queue.lock() {
+            q.extend(events);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
