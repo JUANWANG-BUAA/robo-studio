@@ -12,6 +12,8 @@ import SourceManagerPanel from '../plugins/SourceManagerPanel.vue'
 import TeleopBridgePanel from '../plugins/TeleopBridgePanel.vue'
 import DiyWorkbenchPanel from '../plugins/DiyWorkbenchPanel.vue'
 import DevInspectorPanel from '../plugins/DevInspectorPanel.vue'
+import MultiCamVideoPanel from '../plugins/MultiCamVideoPanel.vue'
+import UrdfControlPanel from '../plugins/UrdfControlPanel.vue'
 
 class StudioPluginRegistry {
   readonly panels: Ref<PanelPluginManifest[]> = ref([])
@@ -114,7 +116,7 @@ export function registerBuiltinPlugins(): void {
   if (builtinsRegistered) return
   builtinsRegistered = true
 
-  // 8 Built-in Panel Plugins
+  // 10 Built-in Panel Plugins
   pluginRegistry.definePanelPlugin({
     id: 'viewport-3d',
     title: '3D 场景视口',
@@ -201,6 +203,28 @@ export function registerBuiltinPlugins(): void {
     component: DevInspectorPanel
   })
 
+  pluginRegistry.definePanelPlugin({
+    id: 'multi-cam',
+    title: '多视角视频流',
+    defaultTitle: '多视角视频',
+    category: 'VLA',
+    description: '硬件加速 2×2 VLA 四视角压缩视频矩阵（前视/左腕/右腕/鸟瞰），支持单屏放大与压缩比监控',
+    icon: 'CAM',
+    entityPaths: ['/camera/front_wide', '/camera/wrist_left', '/camera/wrist_right', '/camera/bev'],
+    component: MultiCamVideoPanel
+  })
+
+  pluginRegistry.definePanelPlugin({
+    id: 'urdf-control',
+    title: 'URDF 关节控制',
+    defaultTitle: 'URDF 关节',
+    category: 'Control',
+    description: 'SO-101 6-DoF 机械臂 / SimpleCar / 自定义 .urdf 运动学模型切换与实时关节伺服、力矩监控',
+    icon: 'ARM',
+    entityPaths: ['/robot/joint_states', '/robot/urdf'],
+    component: UrdfControlPanel
+  })
+
   // 5 Built-in Protocol Plugins
   pluginRegistry.defineProtocolPlugin({
     id: 'slam_demo',
@@ -236,11 +260,11 @@ export function registerBuiltinPlugins(): void {
   })
 
   pluginRegistry.defineProtocolPlugin({
-    id: 'zenoh_ros2_stub',
-    name: 'Zenoh / ROS2 DDS 扩展接口',
-    protocol: 'Zenoh 1.0 / CDR (SDK Ready)',
-    description: '预留 ProtocolPlugin 扩展桩，支持后续零拷贝接入 ROS2 CycloneDDS / Zenoh 与 SocketCAN',
-    defaultUrl: 'tcp/127.0.0.1:7447',
+    id: 'zenoh_ros2',
+    name: 'Zenoh / ROS2 原生桥接',
+    protocol: 'Zenoh REST / ROS 2 CDR',
+    description: '原生桥接 ROS 2 Humble / Zenoh 1.0 实时话题流，支持零拷贝点云、TF 与多相机订阅',
+    defaultUrl: 'http://127.0.0.1:8000',
     bidirectional: true
   })
 }

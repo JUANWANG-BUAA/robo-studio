@@ -1,16 +1,17 @@
 //! Pure-std HTTP/1.1 router, embedded SPA serving, runtime tick engine, and REST APIs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use rs_adapters::foxglove_ws::FoxgloveWsAdapter;
 use rs_adapters::mcap_source::McapReplayAdapter;
@@ -18,14 +19,21 @@ use rs_adapters::open_dataset::OpenDatasetAdapter;
 use rs_adapters::simplecar_http::proxy_request;
 use rs_adapters::slam_demo::SlamDemoAdapter;
 use rs_adapters::traits::{
-    build_source_catalog, AdapterEvent, DataSourceAdapter, TimelineCommand, ZenohRos2PluginStub,
+    build_source_catalog, AdapterEvent, DataSourceAdapter, TimelineCommand,
 };
+use rs_adapters::zenoh_bridge::ZenohRos2Adapter;
 use rs_core::dataset::discover_open_datasets;
 use rs_core::mcap_reader::discover_mcap_files;
-use rs_core::store::{CachedCameraFrame, CachedLiveScan, ExtrinsicsConfig, StudioStore};
+use rs_core::mcap_writer::{verify_mcap_crc, McapWriter};
+use rs_core::octree::OctreeLodMap;
+use rs_core::store::{
+    CachedCameraFrame, CachedCompressedCamera, CachedLiveScan, ExtrinsicsConfig,
+    RecordedEpisodeMessage, StudioStore,
+};
 use rs_core::wire::{
-    encode_camera_rgb24, encode_live_scan_points, encode_pose_graph, encode_telemetry_timeline,
-    encode_tf_batch, encode_vla_vlm_overlay, encode_voxel_chunk_delta,
+    encode_camera_rgb24, encode_compressed_video_frame, encode_gaussian_splat_batch,
+    encode_joint_states, encode_live_scan_points, encode_pose_graph, encode_telemetry_timeline,
+    encode_tf_batch, encode_vla_vlm_overlay, encode_voxel_chunk_delta, NavGoal,
 };
 
 use crate::ws_bin::WsBinHub;
@@ -45,7 +53,18 @@ pub struct ServerConfig {
     pub simplecar_foxglove_url: String,
     pub mcap_dir: PathBuf,
     pub dataset_dir: PathBuf,
+    pub exports_dir: PathBuf,
+    pub plugins_dir: PathBuf,
     pub initial_source: String,
+}
+
+fn default_plugins_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".robostudio").join("plugins");
+        }
+    }
+    PathBuf::from("/Users/juanwang/code/project_python/graduate/robo-studio/.robostudio_plugins")
 }
 
 impl Default for ServerConfig {
@@ -60,6 +79,10 @@ impl Default for ServerConfig {
             dataset_dir: PathBuf::from(
                 "/Users/juanwang/code/project_python/graduate/robo-studio/datasets",
             ),
+            exports_dir: PathBuf::from(
+                "/Users/juanwang/code/project_python/graduate/robo-studio/exports",
+            ),
+            plugins_dir: default_plugins_dir(),
             initial_source: "slam_demo".to_string(),
         }
     }
@@ -247,10 +270,13 @@ fn create_adapter(
             let adapter = McapReplayAdapter::from_file(&resolved_path)?;
             Ok(("mcap_replay".to_string(), Box::new(adapter)))
         }
-        "zenoh_ros2_dds" => Ok((
-            "zenoh_ros2_dds".to_string(),
-            Box::new(ZenohRos2PluginStub::new()),
-        )),
+        "zenoh_ros2_dds" | "zenoh_bridge" => {
+            let url = custom_url.unwrap_or("http://127.0.0.1:8000");
+            Ok((
+                "zenoh_ros2_dds".to_string(),
+                Box::new(ZenohRos2Adapter::new(url)),
+            ))
+        }
         other => Err(format!("unknown data source id: '{other}'")),
     }
 }
@@ -289,6 +315,12 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
                 voxel_size_mm,
                 points,
             } => {
+                if reset_map {
+                    store.octree.clear();
+                }
+                if !points.is_empty() {
+                    store.octree.insert_batch(&points);
+                }
                 if voxel_size_mm <= 5 {
                     if reset_map {
                         store.voxel_map.clear();
@@ -339,6 +371,15 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
             } => {
                 let seq = store.next_seq();
                 let bin = encode_tf_batch(timestamp_ns, seq, &payload);
+                if let Ok(json_bytes) = serde_json::to_vec(&payload) {
+                    store.push_episode_message(RecordedEpisodeMessage {
+                        timestamp_ns,
+                        topic: "/tf".to_string(),
+                        schema_name: "foxglove.FrameTransforms".to_string(),
+                        encoding: "json".to_string(),
+                        data: json_bytes,
+                    });
+                }
                 store.latest_tf = Some((timestamp_ns, payload));
                 frames.push(bin);
             }
@@ -369,6 +410,43 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
                 });
                 frames.push(bin);
             }
+            AdapterEvent::CompressedVideoFrame {
+                timestamp_ns,
+                cam_id,
+                codec,
+                raw_kb,
+                width,
+                height,
+                frame_seq,
+                data,
+            } => {
+                let seq = store.next_seq();
+                let bin = encode_compressed_video_frame(
+                    timestamp_ns,
+                    seq,
+                    cam_id,
+                    codec,
+                    raw_kb,
+                    width,
+                    height,
+                    frame_seq,
+                    &data,
+                );
+                store.latest_compressed_cameras.insert(
+                    cam_id,
+                    CachedCompressedCamera {
+                        timestamp_ns,
+                        cam_id,
+                        codec,
+                        raw_kb,
+                        width,
+                        height,
+                        frame_seq,
+                        data,
+                    },
+                );
+                frames.push(bin);
+            }
             AdapterEvent::TelemetryAndTimeline {
                 timestamp_ns,
                 mut payload,
@@ -378,6 +456,15 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
                 }
                 let seq = store.next_seq();
                 let bin = encode_telemetry_timeline(timestamp_ns, seq, &payload);
+                if let Ok(json_bytes) = serde_json::to_vec(&payload.metrics) {
+                    store.push_episode_message(RecordedEpisodeMessage {
+                        timestamp_ns,
+                        topic: "/robostudio/metrics".to_string(),
+                        schema_name: "robostudio.StudioMetrics".to_string(),
+                        encoding: "json".to_string(),
+                        data: json_bytes,
+                    });
+                }
                 store.telemetry = payload;
                 frames.push(bin);
             }
@@ -387,8 +474,63 @@ fn apply_events_to_store(store: &mut StudioStore, events: Vec<AdapterEvent>) -> 
             } => {
                 let seq = store.next_seq();
                 let bin = encode_vla_vlm_overlay(timestamp_ns, seq, &payload);
+                if let Ok(json_bytes) = serde_json::to_vec(&payload) {
+                    store.push_episode_message(RecordedEpisodeMessage {
+                        timestamp_ns,
+                        topic: "/vla/action_chunk".to_string(),
+                        schema_name: "robostudio.VlaVlmOverlay".to_string(),
+                        encoding: "json".to_string(),
+                        data: json_bytes,
+                    });
+                }
                 store.latest_vla = Some((timestamp_ns, payload));
                 frames.push(bin);
+            }
+            AdapterEvent::JointStates {
+                timestamp_ns,
+                payload,
+            } => {
+                let seq = store.next_seq();
+                let bin = encode_joint_states(timestamp_ns, seq, &payload);
+                if let Ok(json_bytes) = serde_json::to_vec(&payload) {
+                    store.push_episode_message(RecordedEpisodeMessage {
+                        timestamp_ns,
+                        topic: "/joint_states".to_string(),
+                        schema_name: "robostudio.JointStates".to_string(),
+                        encoding: "json".to_string(),
+                        data: json_bytes,
+                    });
+                }
+                store.latest_joint_states = Some((timestamp_ns, payload));
+                frames.push(bin);
+            }
+            AdapterEvent::GaussianSplatBatch {
+                timestamp_ns,
+                reset,
+                splats,
+            } => {
+                if reset {
+                    store.latest_splats = Some((timestamp_ns, splats.clone()));
+                } else {
+                    let (_, buf) = store
+                        .latest_splats
+                        .get_or_insert_with(|| (timestamp_ns, Vec::new()));
+                    buf.extend_from_slice(&splats);
+                }
+                if splats.is_empty() {
+                    let seq = store.next_seq();
+                    frames.push(encode_gaussian_splat_batch(timestamp_ns, seq, reset, &[]));
+                } else {
+                    for (idx, chunk) in splats.chunks(2048).enumerate() {
+                        let seq = store.next_seq();
+                        frames.push(encode_gaussian_splat_batch(
+                            timestamp_ns,
+                            seq,
+                            reset && idx == 0,
+                            chunk,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -528,7 +670,7 @@ fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
     if req.method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\n\
              Access-Control-Allow-Origin: *\r\n\
-             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
              Access-Control-Allow-Headers: Content-Type, Authorization, X-Filename\r\n\
              Content-Length: 0\r\n\
              Connection: close\r\n\r\n";
@@ -609,6 +751,76 @@ fn handle_connection(mut stream: TcpStream, app: Arc<SharedApp>) {
         }
         ("POST", "/api/datasets/upload") => {
             handle_dataset_upload(&mut stream, &req, &app);
+        }
+        ("POST", "/api/datasets/open_path") => {
+            handle_dataset_open_path(&mut stream, &req.body, &app);
+        }
+        ("GET", "/api/octree/stats") => {
+            let stats = app.runtime.lock().unwrap().store.octree.stats();
+            send_json(&mut stream, 200, &json!({ "ok": true, "stats": stats }));
+        }
+        ("POST", "/api/octree/lod") => {
+            handle_octree_lod(&mut stream, &req.body, &app);
+        }
+        ("GET", "/api/robot/joints") => {
+            let js = app
+                .runtime
+                .lock()
+                .unwrap()
+                .store
+                .latest_joint_states
+                .as_ref()
+                .map(|(_, p)| p.clone());
+            send_json(
+                &mut stream,
+                200,
+                &json!({ "ok": true, "joint_states": js }),
+            );
+        }
+        ("POST", "/api/robot/joints") => {
+            handle_robot_joints(&mut stream, &req.body, &app);
+        }
+        ("GET", "/api/nav/goal") => {
+            let goal = app
+                .runtime
+                .lock()
+                .unwrap()
+                .store
+                .latest_joint_states
+                .as_ref()
+                .and_then(|(_, p)| p.nav_goal);
+            send_json(&mut stream, 200, &json!({ "ok": true, "nav_goal": goal }));
+        }
+        ("POST", "/api/nav/goal") => {
+            handle_nav_goal(&mut stream, &req.body, &app);
+        }
+        ("POST", "/api/episodes/slice") => {
+            handle_episode_slice(&mut stream, &req.body, &app);
+        }
+        ("GET", "/api/exports") => {
+            handle_list_exports(&mut stream, &app);
+        }
+        ("GET", path) if path.starts_with("/api/exports/") => {
+            let fname = &path["/api/exports/".len()..];
+            handle_download_export(&mut stream, fname, &app);
+        }
+        ("GET", "/api/plugins/diy") => {
+            handle_list_diy_plugins(&mut stream, &app);
+        }
+        ("POST", "/api/plugins/diy") => {
+            handle_save_diy_plugin(&mut stream, &req.body, &app);
+        }
+        ("DELETE", "/api/plugins/diy") => {
+            let id = extract_query_param(&req.query, "id").or_else(|| {
+                serde_json::from_slice::<Value>(&req.body)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(Value::as_str).map(ToString::to_string))
+            });
+            handle_delete_diy_plugin(&mut stream, id.as_deref().unwrap_or(""), &app);
+        }
+        ("DELETE", path) if path.starts_with("/api/plugins/diy/") => {
+            let id = percent_decode(&path["/api/plugins/diy/".len()..]);
+            handle_delete_diy_plugin(&mut stream, &id, &app);
         }
         ("GET", "/api/vla/state") => {
             let (prompt, overlay) = {
@@ -1153,7 +1365,7 @@ fn send_raw(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization, X-Filename\r\n\
          Connection: close\r\n\r\n",
         status_reason(status),
@@ -1162,6 +1374,812 @@ fn send_raw(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+// ---------------------------------------------------------------------------
+// v0.3 Pillar Handlers: Open Path, Octree LOD, Robot Joints & Nav Goal,
+// Episode Slicer & Exports, and Persistent DIY Plugin Store
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct OpenPathBody {
+    path: String,
+    gt_path: Option<String>,
+}
+
+fn handle_dataset_open_path(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
+    let parsed: OpenPathBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &json!({ "ok": false, "error": format!("invalid open_path JSON: {e}") }),
+            );
+            return;
+        }
+    };
+    let path = PathBuf::from(parsed.path.trim());
+    if !path.is_file() {
+        send_json(
+            stream,
+            404,
+            &json!({ "ok": false, "error": format!("local file not found: {}", path.display()) }),
+        );
+        return;
+    }
+
+    let mut adapter = match OpenDatasetAdapter::from_path(
+        &path,
+        parsed.gt_path.as_deref().map(Path::new),
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            send_json(stream, 400, &json!({ "ok": false, "error": e }));
+            return;
+        }
+    };
+
+    let (frames, tel, parse_info) = {
+        let mut rt = app.runtime.lock().unwrap();
+        let prompt = rt.store.vla_prompt.clone();
+        let _ = adapter.set_vla_prompt(&prompt);
+        rt.store.reset_for_source("open_dataset", adapter.mode());
+        let parse_info = adapter.last_parse_info();
+        let mut frames = Vec::new();
+        let seq = rt.store.next_seq();
+        frames.push(encode_voxel_chunk_delta(0, seq, true, 1, &[]));
+        let prime = adapter.tick(0.05);
+        frames.extend(apply_events_to_store(&mut rt.store, prime));
+        let tel = adapter.telemetry();
+        rt.adapter = Box::new(adapter);
+        rt.active_source_id = "open_dataset".to_string();
+        rt.last_parse_info = parse_info.clone();
+        (frames, tel, parse_info)
+    };
+
+    for frame in &frames {
+        app.ws_hub.broadcast_binary(frame);
+    }
+
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "active_source": "open_dataset",
+            "path": path.display().to_string(),
+            "parse_info": parse_info,
+            "timeline": tel,
+        }),
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct OctreeLodBody {
+    level: u8,
+}
+
+fn handle_octree_lod(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
+    let parsed: OctreeLodBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &json!({ "ok": false, "error": format!("invalid octree LOD JSON: {e}") }),
+            );
+            return;
+        }
+    };
+    if parsed.level > 2 {
+        send_json(
+            stream,
+            400,
+            &json!({ "ok": false, "error": "level must be 0, 1, or 2" }),
+        );
+        return;
+    }
+
+    let (frames, pts_count, stats) = {
+        let mut rt = app.runtime.lock().unwrap();
+        rt.store.octree.set_active_level(parsed.level);
+        let pts = rt.store.octree.query_level(parsed.level);
+        let voxel_mm = OctreeLodMap::voxel_size_mm_for_level(parsed.level);
+        let ts = rt.store.telemetry.cursor_ns;
+        let mut frames = Vec::new();
+        if pts.is_empty() {
+            let seq = rt.store.next_seq();
+            frames.push(encode_voxel_chunk_delta(ts, seq, true, voxel_mm, &[]));
+        } else {
+            for (idx, chunk) in pts.chunks(16_384).enumerate() {
+                let seq = rt.store.next_seq();
+                frames.push(encode_voxel_chunk_delta(
+                    ts,
+                    seq,
+                    idx == 0,
+                    voxel_mm,
+                    chunk,
+                ));
+            }
+        }
+        let stats = rt.store.octree.stats();
+        (frames, pts.len(), stats)
+    };
+
+    for frame in &frames {
+        app.ws_hub.broadcast_binary(frame);
+    }
+
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "level": parsed.level,
+            "points_broadcast": pts_count,
+            "stats": stats,
+        }),
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct RobotJointsBody {
+    #[serde(default)]
+    positions: Option<Value>,
+    names: Option<Vec<String>>,
+    #[serde(default)]
+    reset: bool,
+}
+
+fn handle_robot_joints(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
+    let parsed: RobotJointsBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &json!({ "ok": false, "error": format!("invalid robot joints JSON: {e}") }),
+            );
+            return;
+        }
+    };
+
+    let (targets, names) = if parsed.reset {
+        (Vec::new(), None)
+    } else {
+        match parsed.positions {
+            Some(Value::Array(arr)) => {
+                let vals: Vec<f32> = arr
+                    .iter()
+                    .filter_map(|v| v.as_f64().map(|f| f as f32))
+                    .collect();
+                (vals, parsed.names)
+            }
+            Some(Value::Object(map)) => {
+                let mut ns = Vec::with_capacity(map.len());
+                let mut vals = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    if let Some(f) = v.as_f64() {
+                        ns.push(k);
+                        vals.push(f as f32);
+                    }
+                }
+                (vals, if ns.is_empty() { parsed.names } else { Some(ns) })
+            }
+            _ => (Vec::new(), parsed.names),
+        }
+    };
+
+    let (frames, js) = {
+        let mut rt = app.runtime.lock().unwrap();
+        let ev = rt.adapter.set_joint_targets(targets, names);
+        let frames = if let Some(e) = ev {
+            apply_events_to_store(&mut rt.store, vec![e])
+        } else {
+            Vec::new()
+        };
+        let js = rt
+            .store
+            .latest_joint_states
+            .as_ref()
+            .map(|(_, p)| p.clone());
+        (frames, js)
+    };
+
+    for frame in &frames {
+        app.ws_hub.broadcast_binary(frame);
+    }
+
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "joint_states": js,
+        }),
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct NavGoalBody {
+    x: f32,
+    y: f32,
+    #[serde(default)]
+    yaw: f32,
+}
+
+fn handle_nav_goal(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
+    let parsed: NavGoalBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &json!({ "ok": false, "error": format!("invalid nav goal JSON: {e}") }),
+            );
+            return;
+        }
+    };
+    if !(parsed.x.is_finite() && parsed.y.is_finite() && parsed.yaw.is_finite()) {
+        send_json(
+            stream,
+            400,
+            &json!({ "ok": false, "error": "nav goal coordinates must be finite" }),
+        );
+        return;
+    }
+
+    let goal = NavGoal {
+        x: parsed.x,
+        y: parsed.y,
+        yaw: parsed.yaw,
+    };
+
+    let (frames, js, overlay) = {
+        let mut rt = app.runtime.lock().unwrap();
+        let events = rt.adapter.set_nav_goal(goal);
+        let frames = apply_events_to_store(&mut rt.store, events);
+        let js = rt
+            .store
+            .latest_joint_states
+            .as_ref()
+            .map(|(_, p)| p.clone());
+        let overlay = rt.store.latest_vla.as_ref().map(|(_, p)| p.clone());
+        (frames, js, overlay)
+    };
+
+    for frame in &frames {
+        app.ws_hub.broadcast_binary(frame);
+    }
+
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "nav_goal": goal,
+            "joint_states": js,
+            "overlay": overlay,
+        }),
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct EpisodeSliceBody {
+    start_ns: u64,
+    end_ns: u64,
+    #[serde(default = "default_slice_tag")]
+    tag: String,
+    #[serde(default = "default_slice_format")]
+    format: String,
+    name: Option<String>,
+}
+
+fn default_slice_tag() -> String {
+    "episode".to_string()
+}
+
+fn default_slice_format() -> String {
+    "mcap".to_string()
+}
+
+fn sanitize_slug(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else if ch.is_whitespace() || ch == '.' {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn handle_episode_slice(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
+    let parsed: EpisodeSliceBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &json!({ "ok": false, "error": format!("invalid episode slice JSON: {e}") }),
+            );
+            return;
+        }
+    };
+
+    let fmt = parsed.format.trim().to_ascii_lowercase();
+    if fmt != "mcap" && fmt != "lerobot_jsonl" {
+        send_json(
+            stream,
+            400,
+            &json!({ "ok": false, "error": "format must be 'mcap' or 'lerobot_jsonl'" }),
+        );
+        return;
+    }
+
+    let (t0, t1) = if parsed.end_ns >= parsed.start_ns {
+        (parsed.start_ns, parsed.end_ns)
+    } else {
+        (parsed.end_ns, parsed.start_ns)
+    };
+    let tag = sanitize_slug(&parsed.tag, "episode");
+    let stem = parsed
+        .name
+        .as_deref()
+        .map(|n| sanitize_slug(n, &tag))
+        .unwrap_or_else(|| format!("{}_{}", tag, now_epoch_ms()));
+    let ext = if fmt == "mcap" { "mcap" } else { "jsonl" };
+    let filename = format!("{stem}.{ext}");
+
+    if let Err(e) = fs::create_dir_all(&app.config.exports_dir) {
+        send_json(
+            stream,
+            500,
+            &json!({ "ok": false, "error": format!("failed to create exports dir: {e}") }),
+        );
+        return;
+    }
+
+    // Collect sliced messages from either active McapRecording or live StudioStore ring buffer
+    struct SlicedMsg {
+        ts_ns: u64,
+        topic: String,
+        schema_name: String,
+        encoding: String,
+        data: Vec<u8>,
+    }
+
+    let (sliced, source_id, task_prompt): (Vec<SlicedMsg>, String, String) = {
+        let rt = app.runtime.lock().unwrap();
+        let source_id = rt.active_source_id.clone();
+        let prompt = rt.store.vla_prompt.clone();
+
+        if let Some(rec) = rt.adapter.current_mcap_recording() {
+            let msgs = if t1 == 0 {
+                rec.messages.iter().collect::<Vec<_>>()
+            } else {
+                rec.messages_in_range(t0, t1)
+            };
+            let out = msgs
+                .into_iter()
+                .map(|m| SlicedMsg {
+                    ts_ns: m.log_time_ns,
+                    topic: m.topic.clone(),
+                    schema_name: rec
+                        .schema_name_for_channel(m.channel_id)
+                        .unwrap_or("application/octet-stream")
+                        .to_string(),
+                    encoding: rec
+                        .channel_encoding(m.channel_id)
+                        .unwrap_or("json")
+                        .to_string(),
+                    data: m.data.clone(),
+                })
+                .collect();
+            (out, source_id, prompt)
+        } else {
+            let mut out: Vec<SlicedMsg> = rt
+                .store
+                .episode_ring
+                .iter()
+                .filter(|m| t1 == 0 || (m.timestamp_ns >= t0 && m.timestamp_ns <= t1))
+                .map(|m| SlicedMsg {
+                    ts_ns: m.timestamp_ns,
+                    topic: m.topic.clone(),
+                    schema_name: m.schema_name.clone(),
+                    encoding: m.encoding.clone(),
+                    data: m.data.clone(),
+                })
+                .collect();
+
+            if out.is_empty() {
+                // Fallback: include current snapshot so a narrow live clip always produces a valid episode
+                let ts = t0.max(rt.store.telemetry.cursor_ns);
+                if let Some((_, ref tf)) = rt.store.latest_tf {
+                    if let Ok(d) = serde_json::to_vec(tf) {
+                        out.push(SlicedMsg {
+                            ts_ns: ts,
+                            topic: "/tf".to_string(),
+                            schema_name: "foxglove.FrameTransforms".to_string(),
+                            encoding: "json".to_string(),
+                            data: d,
+                        });
+                    }
+                }
+                if let Some((_, ref js)) = rt.store.latest_joint_states {
+                    if let Ok(d) = serde_json::to_vec(js) {
+                        out.push(SlicedMsg {
+                            ts_ns: ts,
+                            topic: "/joint_states".to_string(),
+                            schema_name: "robostudio.JointStates".to_string(),
+                            encoding: "json".to_string(),
+                            data: d,
+                        });
+                    }
+                }
+                if let Ok(d) = serde_json::to_vec(&rt.store.telemetry.metrics) {
+                    out.push(SlicedMsg {
+                        ts_ns: ts,
+                        topic: "/robostudio/metrics".to_string(),
+                        schema_name: "robostudio.StudioMetrics".to_string(),
+                        encoding: "json".to_string(),
+                        data: d,
+                    });
+                }
+            }
+            (out, source_id, prompt)
+        }
+    };
+
+    let frames_kept = sliced.len();
+    let out_path = app.config.exports_dir.join(&filename);
+    let (bytes_written, crc_verified) = if fmt == "mcap" {
+        let mut writer = McapWriter::new("ros2", "robostudio-v0.3-slicer");
+        let mut schema_ids: BTreeMap<String, u16> = BTreeMap::new();
+        let mut channel_ids: BTreeMap<(String, String), u16> = BTreeMap::new();
+
+        for (seq, m) in sliced.iter().enumerate() {
+            let s_id = *schema_ids.entry(m.schema_name.clone()).or_insert_with(|| {
+                let s_enc = if m.encoding == "cdr" {
+                    "ros2msg"
+                } else {
+                    "jsonschema"
+                };
+                writer.add_schema(&m.schema_name, s_enc, b"")
+            });
+            let c_id = *channel_ids
+                .entry((m.topic.clone(), m.encoding.clone()))
+                .or_insert_with(|| {
+                    let mut meta = BTreeMap::new();
+                    meta.insert("tag".to_string(), tag.clone());
+                    meta.insert("source_id".to_string(), source_id.clone());
+                    writer.add_channel(s_id, &m.topic, &m.encoding, &meta)
+                });
+            writer.write_message(c_id, seq as u32, m.ts_ns, m.ts_ns, &m.data);
+        }
+
+        let mcap_bytes = writer.finish();
+        let crc_ok = verify_mcap_crc(&mcap_bytes).unwrap_or(false);
+        if let Err(e) = fs::write(&out_path, &mcap_bytes) {
+            send_json(
+                stream,
+                500,
+                &json!({ "ok": false, "error": format!("failed to write export: {e}") }),
+            );
+            return;
+        }
+        (mcap_bytes.len(), crc_ok)
+    } else {
+        let mut lines = String::new();
+        let base_ts = sliced.first().map(|m| m.ts_ns).unwrap_or(t0);
+        for (idx, m) in sliced.iter().enumerate() {
+            let payload_val: Value = if m.encoding == "json" {
+                serde_json::from_slice(&m.data).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({ "encoding": m.encoding, "byte_len": m.data.len() })
+            };
+            let row = json!({
+                "episode_index": 0,
+                "frame_index": idx,
+                "timestamp": (m.ts_ns.saturating_sub(base_ts)) as f64 * 1e-9,
+                "timestamp_ns": m.ts_ns,
+                "task": task_prompt,
+                "tag": tag,
+                "source_id": source_id,
+                "topic": m.topic,
+                "payload": payload_val,
+            });
+            if let Ok(line) = serde_json::to_string(&row) {
+                lines.push_str(&line);
+                lines.push('\n');
+            }
+        }
+        let raw = lines.as_bytes();
+        if let Err(e) = fs::write(&out_path, raw) {
+            send_json(
+                stream,
+                500,
+                &json!({ "ok": false, "error": format!("failed to write jsonl export: {e}") }),
+            );
+            return;
+        }
+        (raw.len(), true)
+    };
+
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "filename": filename,
+            "download_url": format!("/api/exports/{filename}"),
+            "format": fmt,
+            "tag": tag,
+            "frames_kept": frames_kept,
+            "bytes_written": bytes_written,
+            "crc_verified": crc_verified,
+        }),
+    );
+}
+
+fn handle_list_exports(stream: &mut TcpStream, app: &Arc<SharedApp>) {
+    let mut items = Vec::new();
+    if let Ok(rd) = fs::read_dir(&app.config.exports_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let format = if ext == "mcap" {
+                "mcap"
+            } else if ext == "jsonl" {
+                "lerobot_jsonl"
+            } else {
+                "unknown"
+            };
+            items.push(json!({
+                "filename": name,
+                "size_bytes": size_bytes,
+                "format": format,
+                "download_url": format!("/api/exports/{name}"),
+            }));
+        }
+    }
+    items.sort_by(|a, b| b["filename"].as_str().cmp(&a["filename"].as_str()));
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "dir": app.config.exports_dir.display().to_string(),
+            "exports": items,
+        }),
+    );
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && name.len() <= 128
+}
+
+fn handle_download_export(stream: &mut TcpStream, raw_name: &str, app: &Arc<SharedApp>) {
+    let decoded = percent_decode(raw_name);
+    if !is_safe_single_filename(&decoded) {
+        send_json(
+            stream,
+            400,
+            &json!({ "ok": false, "error": "invalid export filename" }),
+        );
+        return;
+    }
+    let path = app.config.exports_dir.join(&decoded);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let mime = if decoded.ends_with(".jsonl") {
+                "application/x-ndjson; charset=utf-8"
+            } else {
+                "application/octet-stream"
+            };
+            send_raw(stream, 200, mime, &bytes);
+        }
+        Err(_) => {
+            send_json(
+                stream,
+                404,
+                &json!({ "ok": false, "error": format!("export '{decoded}' not found") }),
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiyPluginManifest {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(default = "default_plugin_kind")]
+    kind: String,
+    code: String,
+    #[serde(default = "default_plugin_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+fn default_plugin_kind() -> String {
+    "panel".to_string()
+}
+
+fn default_plugin_enabled() -> bool {
+    true
+}
+
+fn validate_plugin_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("plugin id must be 1..=64 characters".to_string());
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("plugin id contains forbidden path characters".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("plugin id may only contain ASCII letters, digits, '_', and '-'".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn handle_list_diy_plugins(stream: &mut TcpStream, app: &Arc<SharedApp>) {
+    let mut plugins: Vec<DiyPluginManifest> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&app.config.plugins_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(raw) = fs::read(&p) {
+                    if let Ok(manifest) = serde_json::from_slice::<DiyPluginManifest>(&raw) {
+                        plugins.push(manifest);
+                    }
+                }
+            }
+        }
+    }
+    plugins.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then(a.id.cmp(&b.id)));
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "dir": app.config.plugins_dir.display().to_string(),
+            "plugins": plugins,
+        }),
+    );
+}
+
+fn handle_save_diy_plugin(stream: &mut TcpStream, body: &[u8], app: &Arc<SharedApp>) {
+    let mut manifest: DiyPluginManifest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &json!({ "ok": false, "error": format!("invalid plugin manifest JSON: {e}") }),
+            );
+            return;
+        }
+    };
+    if manifest.name.trim().is_empty() {
+        send_json(
+            stream,
+            400,
+            &json!({ "ok": false, "error": "plugin name must not be empty" }),
+        );
+        return;
+    }
+    let clean_id = if manifest.id.trim().is_empty() {
+        sanitize_slug(&manifest.name, "plugin")
+    } else {
+        match validate_plugin_id(&manifest.id) {
+            Ok(id) => id,
+            Err(e) => {
+                send_json(stream, 400, &json!({ "ok": false, "error": e }));
+                return;
+            }
+        }
+    };
+    manifest.id = clean_id.clone();
+    manifest.updated_at_ms = now_epoch_ms();
+
+    if let Err(e) = fs::create_dir_all(&app.config.plugins_dir) {
+        send_json(
+            stream,
+            500,
+            &json!({ "ok": false, "error": format!("failed to create plugins dir: {e}") }),
+        );
+        return;
+    }
+    let target = app.config.plugins_dir.join(format!("{clean_id}.json"));
+    let json_bytes = serde_json::to_vec_pretty(&manifest).unwrap_or_else(|_| b"{}".to_vec());
+    if let Err(e) = fs::write(&target, &json_bytes) {
+        send_json(
+            stream,
+            500,
+            &json!({ "ok": false, "error": format!("failed to persist plugin: {e}") }),
+        );
+        return;
+    }
+
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "plugin": manifest,
+        }),
+    );
+}
+
+fn handle_delete_diy_plugin(stream: &mut TcpStream, raw_id: &str, app: &Arc<SharedApp>) {
+    let clean_id = match validate_plugin_id(raw_id) {
+        Ok(id) => id,
+        Err(e) => {
+            send_json(stream, 400, &json!({ "ok": false, "error": e }));
+            return;
+        }
+    };
+    let target = app.config.plugins_dir.join(format!("{clean_id}.json"));
+    if !target.is_file() {
+        send_json(
+            stream,
+            404,
+            &json!({ "ok": false, "error": format!("plugin '{clean_id}' not found") }),
+        );
+        return;
+    }
+    if let Err(e) = fs::remove_file(&target) {
+        send_json(
+            stream,
+            500,
+            &json!({ "ok": false, "error": format!("failed to remove plugin: {e}") }),
+        );
+        return;
+    }
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "deleted": clean_id,
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -1306,6 +2324,9 @@ mod tests {
                 RsbMessage::CameraRgb24 { .. } => saw_cam = true,
                 RsbMessage::TelemetryAndTimeline { .. } => saw_tel = true,
                 RsbMessage::VlaVlmOverlay { .. } => saw_vla = true,
+                RsbMessage::CompressedVideoFrame { .. }
+                | RsbMessage::JointStates { .. }
+                | RsbMessage::GaussianSplatBatch { .. } => {}
             }
             if saw_voxel && saw_tf && saw_scan && saw_pg && saw_cam && saw_tel && saw_vla {
                 break;

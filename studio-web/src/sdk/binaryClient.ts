@@ -1,13 +1,20 @@
 import { ref, shallowRef, type Ref, type ShallowRef } from 'vue'
 import type {
   CameraRgbFrame,
+  CompressedVideoFrame,
   DataSourceManifest,
   DebugStatsPayload,
   DiyAlertEntry,
+  EpisodeSliceResult,
   ExtrinsicsConfig,
+  GaussianSplatBatch,
+  JointStatesPayload,
   LiveScanFrame,
   McapFileSummary,
+  NavGoal,
+  OctreeStats,
   OpenDatasetSummary,
+  PersistedDiyPlugin,
   PoseGraphPayload,
   StudioStreamEvents,
   TelemetryTimelinePayload,
@@ -76,6 +83,9 @@ export const MSG_POSE_GRAPH = 0x04
 export const MSG_CAMERA_RGB24 = 0x05
 export const MSG_TELEMETRY_TIMELINE = 0x06
 export const MSG_VLA_VLM_OVERLAY = 0x07
+export const MSG_COMPRESSED_VIDEO = 0x08
+export const MSG_JOINT_STATES = 0x09
+export const MSG_GAUSSIAN_SPLATS = 0x0a
 
 function createEmptyRsbStats(): Record<number, { count: number; bytes: number }> {
   return {
@@ -85,7 +95,10 @@ function createEmptyRsbStats(): Record<number, { count: number; bytes: number }>
     [MSG_POSE_GRAPH]: { count: 0, bytes: 0 },
     [MSG_CAMERA_RGB24]: { count: 0, bytes: 0 },
     [MSG_TELEMETRY_TIMELINE]: { count: 0, bytes: 0 },
-    [MSG_VLA_VLM_OVERLAY]: { count: 0, bytes: 0 }
+    [MSG_VLA_VLM_OVERLAY]: { count: 0, bytes: 0 },
+    [MSG_COMPRESSED_VIDEO]: { count: 0, bytes: 0 },
+    [MSG_JOINT_STATES]: { count: 0, bytes: 0 },
+    [MSG_GAUSSIAN_SPLATS]: { count: 0, bytes: 0 }
   }
 }
 
@@ -108,6 +121,11 @@ class StudioBinaryClient {
   readonly latestScan: ShallowRef<LiveScanFrame | null> = shallowRef(null)
   readonly latestTf: Ref<TfBatch | null> = ref(null)
   readonly latestVla: Ref<VlaVlmOverlayPayload | null> = ref(null)
+  readonly latestCompressedCams: ShallowRef<Record<number, CompressedVideoFrame>> = shallowRef({})
+  readonly latestJointStates: Ref<JointStatesPayload | null> = ref(null)
+  readonly latestGaussianSplats: ShallowRef<GaussianSplatBatch | null> = shallowRef(null)
+  readonly activeUrdfPreset: Ref<'so101_arm' | 'simplecar_mobile' | 'custom'> = ref('so101_arm')
+  readonly activeUrdfXml: Ref<string | null> = ref(null)
   readonly extrinsics: Ref<ExtrinsicsConfig> = ref({ ...DEFAULT_EXTRINSICS })
   readonly selectedKeyframeId: Ref<number | null> = ref(null)
   readonly rsbStats: Ref<Record<number, { count: number; bytes: number }>> = ref(
@@ -138,6 +156,9 @@ class StudioBinaryClient {
     cameraFrame: new Set(),
     telemetry: new Set(),
     vlaOverlay: new Set(),
+    compressedVideo: new Set(),
+    jointStates: new Set(),
+    gaussianSplats: new Set(),
     connected: new Set()
   }
 
@@ -475,6 +496,78 @@ class StudioBinaryClient {
         break
       }
 
+      case MSG_COMPRESSED_VIDEO: {
+        if (buf.byteLength < 36) return
+        const camId = view.getUint8(20)
+        const rawCodec = view.getUint8(21)
+        const codec = (rawCodec === 1 ? 1 : rawCodec === 2 ? 2 : 0) as 0 | 1 | 2
+        const rawKb = view.getUint16(22, true)
+        const width = view.getUint32(24, true)
+        const height = view.getUint32(28, true)
+        const frameSeq = view.getUint32(32, true)
+        const data = new Uint8Array(buf, 36)
+        const frame: CompressedVideoFrame = {
+          timestampNs,
+          seq,
+          camId,
+          codec,
+          rawKb,
+          width,
+          height,
+          frameSeq,
+          data
+        }
+        this.latestCompressedCams.value = {
+          ...this.latestCompressedCams.value,
+          [camId]: frame
+        }
+        this.emit('compressedVideo', frame)
+        break
+      }
+
+      case MSG_JOINT_STATES: {
+        const parsed = this.decodeJsonPayload<Partial<JointStatesPayload>>(bytes, 20)
+        if (!parsed) return
+        const rawEe = parsed.ee_target
+        const eeTarget: [number, number, number] =
+          Array.isArray(rawEe) && rawEe.length >= 3
+            ? [Number(rawEe[0]) || 0, Number(rawEe[1]) || 0, Number(rawEe[2]) || 0]
+            : [0, 0, 0]
+        const payload: JointStatesPayload = {
+          timestampNs: typeof parsed.timestampNs === 'number' ? parsed.timestampNs : timestampNs,
+          robot_id: typeof parsed.robot_id === 'string' ? parsed.robot_id : 'so101_arm',
+          names: Array.isArray(parsed.names) ? parsed.names : [],
+          positions: Array.isArray(parsed.positions) ? parsed.positions : [],
+          velocities: Array.isArray(parsed.velocities) ? parsed.velocities : [],
+          efforts: Array.isArray(parsed.efforts) ? parsed.efforts : [],
+          ee_target: eeTarget,
+          nav_goal: parsed.nav_goal ?? null
+        }
+        this.latestJointStates.value = payload
+        this.emit('jointStates', payload)
+        break
+      }
+
+      case MSG_GAUSSIAN_SPLATS: {
+        if (buf.byteLength < 28) return
+        const splatCount = view.getUint32(20, true)
+        const flags = view.getUint8(24)
+        const reset = (flags & 1) !== 0
+        const availableFloats = Math.floor((buf.byteLength - 28) / 4)
+        const actualCount = Math.min(splatCount, Math.floor(availableFloats / 14))
+        const data = new Float32Array(buf, 28, actualCount * 14)
+        const batch: GaussianSplatBatch = {
+          timestampNs,
+          seq,
+          reset,
+          splatCount: actualCount,
+          data
+        }
+        this.latestGaussianSplats.value = batch
+        this.emit('gaussianSplats', batch)
+        break
+      }
+
       default:
         break
     }
@@ -628,6 +721,133 @@ class StudioBinaryClient {
     const direct = await this.requestJson<Record<string, unknown>>('/api/simplecar/state')
     if (direct) return direct
     return this.proxySimpleCar('/api/state', undefined, { method: 'GET' })
+  }
+
+  async sendNavGoal(goal: NavGoal): Promise<boolean> {
+    const res = await this.requestJson<{ ok?: boolean }>('/api/nav/goal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(goal)
+    })
+    return Boolean(res && res.ok !== false)
+  }
+
+  async setRobotJoints(req: {
+    robot_id?: string
+    positions?: Record<string, number>
+    ee_target?: [number, number, number]
+  }): Promise<boolean> {
+    const res = await this.requestJson<{ ok?: boolean }>('/api/robot/joints', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req)
+    })
+    return Boolean(res && res.ok !== false)
+  }
+
+  async fetchOctreeStats(): Promise<OctreeStats | null> {
+    return this.requestJson<OctreeStats>('/api/octree/stats')
+  }
+
+  async setOctreeLod(level: 0 | 1 | 2): Promise<boolean> {
+    const res = await this.requestJson<{ ok?: boolean }>('/api/octree/lod', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ level })
+    })
+    return Boolean(res && res.ok !== false)
+  }
+
+  async sliceEpisode(req: {
+    start_ns: number
+    end_ns: number
+    tag: string
+    format: 'mcap' | 'lerobot_jsonl'
+    name?: string
+  }): Promise<EpisodeSliceResult | null> {
+    try {
+      const resp = await fetch('/api/episodes/slice', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req)
+      })
+      const text = await resp.text()
+      if (!text) {
+        return resp.ok ? { ok: true } : { ok: false, error: `切片导出失败 (HTTP ${resp.status})` }
+      }
+      const parsed = JSON.parse(text) as EpisodeSliceResult
+      return {
+        ...parsed,
+        ok: Boolean(parsed.ok && resp.ok),
+        error: parsed.error ?? (!resp.ok ? `切片导出失败 (HTTP ${resp.status})` : undefined)
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '网络请求失败'
+      }
+    }
+  }
+
+  async fetchDiyPlugins(): Promise<PersistedDiyPlugin[]> {
+    const res = await this.requestJson<
+      PersistedDiyPlugin[] | { plugins?: PersistedDiyPlugin[] }
+    >('/api/plugins/diy')
+    if (Array.isArray(res)) return res
+    if (res && Array.isArray(res.plugins)) return res.plugins
+    return []
+  }
+
+  async saveDiyPlugin(plugin: PersistedDiyPlugin): Promise<boolean> {
+    const res = await this.requestJson<{ ok?: boolean }>('/api/plugins/diy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(plugin)
+    })
+    return Boolean(res && res.ok !== false)
+  }
+
+  async deleteDiyPlugin(id: string): Promise<boolean> {
+    const res = await this.requestJson<{ ok?: boolean }>(
+      `/api/plugins/diy/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE'
+      }
+    )
+    return Boolean(res && res.ok !== false)
+  }
+
+  async openLocalPath(
+    path: string
+  ): Promise<{ ok: boolean; error?: string; dataset?: OpenDatasetSummary }> {
+    try {
+      const resp = await fetch('/api/datasets/open_path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path })
+      })
+      const text = await resp.text()
+      if (!text) {
+        return resp.ok
+          ? { ok: true }
+          : { ok: false, error: `打开本地路径失败 (HTTP ${resp.status})` }
+      }
+      const parsed = JSON.parse(text) as {
+        ok?: boolean
+        error?: string
+        dataset?: OpenDatasetSummary
+      }
+      return {
+        ok: Boolean(parsed.ok && resp.ok),
+        dataset: parsed.dataset,
+        error: parsed.error ?? (!resp.ok ? `打开本地路径失败 (HTTP ${resp.status})` : undefined)
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '网络请求失败'
+      }
+    }
   }
 
   private async requestJson<T>(url: string, init?: RequestInit): Promise<T | null> {

@@ -86,6 +86,7 @@ const activeSourceLabel = computed(() => {
   if (id === 'open_dataset') return '开源数据集'
   if (id === 'foxglove_simplecar') return 'SimpleCar 实车'
   if (id === 'mcap_replay') return 'MCAP 回放'
+  if (id === 'zenoh_ros2' || id === 'zenoh_ros2_dds') return 'Zenoh / ROS2'
   return id
 })
 
@@ -256,7 +257,11 @@ function addPanelToFirstLeaf(pluginId: string): void {
 
 function handleSelectSource(sourceId: string): void {
   const extra =
-    sourceId === 'foxglove_simplecar' ? { url: 'ws://127.0.0.1:8765' } : undefined
+    sourceId === 'foxglove_simplecar'
+      ? { url: 'ws://127.0.0.1:8765' }
+      : sourceId === 'zenoh_ros2'
+        ? { url: 'http://127.0.0.1:8000' }
+        : undefined
   void studioStream.selectSource({ source_id: sourceId, ...extra })
   showToast(`已切换数据源：${sourceId}`)
 }

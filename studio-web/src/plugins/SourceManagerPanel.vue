@@ -5,6 +5,7 @@ import { pluginRegistry } from '../sdk/registry'
 import type { McapFileSummary, OpenDatasetSummary } from '../sdk/types'
 
 const simpleCarWsUrl = ref('ws://127.0.0.1:8765')
+const zenohRestUrl = ref('http://127.0.0.1:8000')
 const mcapFiles = ref<McapFileSummary[]>([])
 const datasets = ref<OpenDatasetSummary[]>([])
 const datasetDir = ref('')
@@ -22,7 +23,16 @@ const uploading = ref(false)
 const uploadFeedback = ref('')
 const uploadError = ref(false)
 
+// Local zero-copy path open state
+const localPathInput = ref('')
+const openingLocalPath = ref(false)
+const localPathFeedback = ref('')
+const localPathError = ref(false)
+
 const activeSourceId = computed(() => studioStream.latestTelemetry.value?.source_id ?? 'slam_demo')
+const isZenohActive = computed(
+  () => activeSourceId.value === 'zenoh_ros2' || activeSourceId.value === 'zenoh_ros2_dds'
+)
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
@@ -42,6 +52,43 @@ function formatBadgeClass(ds: OpenDatasetSummary): string {
   if (ds.category === 'pointcloud') return 'rs-badge--blue'
   if (ds.category === 'trajectory') return 'rs-badge--ok'
   return 'rs-badge--warn'
+}
+
+function formatDisplayBadge(ds: OpenDatasetSummary): string {
+  const lowerName = ds.name.toLowerCase()
+  const lowerFmt = ds.format.toLowerCase()
+  if (
+    lowerName.includes('ros2_humble_zstd_cdr') ||
+    (lowerFmt.includes('mcap') && (lowerFmt.includes('zstd') || lowerFmt.includes('cdr')))
+  ) {
+    return ds.format.includes('zstd+CDR') ? ds.format : 'mcap_v0 (zstd+CDR)'
+  }
+  return ds.format
+}
+
+async function handleOpenLocalPath(): Promise<void> {
+  const targetPath = localPathInput.value.trim()
+  if (!targetPath || openingLocalPath.value) return
+  openingLocalPath.value = true
+  localPathFeedback.value = '正在零拷贝打开本地文件...'
+  localPathError.value = false
+  try {
+    const res = await studioStream.openLocalPath(targetPath)
+    if (!res.ok) {
+      localPathError.value = true
+      localPathFeedback.value = res.error ?? '打开失败，请确认绝对路径存在且格式受支持'
+      return
+    }
+    localPathFeedback.value = `零拷贝已直开：${res.dataset?.name ?? targetPath}`
+    await refreshDatasets()
+    if (res.dataset) {
+      activeDatasetId.value = res.dataset.id
+      feedback.value = `已零拷贝加载 ${res.dataset.name}`
+      feedbackError.value = false
+    }
+  } finally {
+    openingLocalPath.value = false
+  }
 }
 
 async function refreshDatasets(): Promise<void> {
@@ -192,7 +239,9 @@ onMounted(() => {
         >
           <div class="dataset-top">
             <span class="dataset-name rs-mono" :title="ds.path">{{ ds.name }}</span>
-            <span class="rs-badge" :class="formatBadgeClass(ds)">{{ ds.format }}</span>
+            <span class="rs-badge dataset-fmt-badge" :class="formatBadgeClass(ds)">
+              {{ formatDisplayBadge(ds) }}
+            </span>
           </div>
           <div class="dataset-meta rs-mono">
             <span>{{ formatBytes(ds.size_bytes) }}</span>
@@ -243,6 +292,33 @@ onMounted(() => {
           :class="{ 'is-error': uploadError }"
         >
           {{ uploadFeedback }}
+        </span>
+      </div>
+
+      <!-- Zero-Copy Local Absolute Path Open (Tauri / Multi-GB files) -->
+      <div class="local-path-box">
+        <span class="rs-section-label">本地大文件零拷贝直开 (open_path)</span>
+        <form class="url-row" @submit.prevent="handleOpenLocalPath">
+          <input
+            v-model="localPathInput"
+            type="text"
+            class="rs-input rs-mono url-input"
+            placeholder="输入本地绝对路径 .mcap / .pcd / .ply / .txt"
+          />
+          <button
+            type="submit"
+            class="rs-btn rs-btn--primary btn-compact"
+            :disabled="openingLocalPath || !localPathInput.trim()"
+          >
+            {{ openingLocalPath ? '打开中...' : '零拷贝直开' }}
+          </button>
+        </form>
+        <span
+          v-if="localPathFeedback"
+          class="drop-status"
+          :class="{ 'is-error': localPathError }"
+        >
+          {{ localPathFeedback }}
         </span>
       </div>
     </article>
@@ -366,15 +442,52 @@ onMounted(() => {
       </div>
     </article>
 
-    <!-- 5. Protocol SDK Preview -->
+    <!-- 5. ROS 2 / Zenoh Native Bridge -->
+    <article
+      class="source-card"
+      :class="{ 'is-active': isZenohActive }"
+    >
+      <div class="card-top">
+        <div class="card-title-row">
+          <span class="card-title">ROS 2 / Zenoh 原生桥接</span>
+          <span
+            class="rs-badge"
+            :class="isZenohActive ? 'rs-badge--ok' : 'rs-badge--blue'"
+          >
+            {{ isZenohActive ? '已桥接' : 'ZENOH / CDR' }}
+          </span>
+        </div>
+        <p class="card-desc">
+          通过 Zenoh REST 桥接直连 ROS 2 Humble / Iron 话题流（PointCloud2 / TF / JointStates / 多路压缩视频），免中间转换。
+        </p>
+      </div>
+      <div class="url-row">
+        <input
+          v-model="zenohRestUrl"
+          type="text"
+          class="rs-input rs-mono url-input"
+          placeholder="http://127.0.0.1:8000"
+        />
+        <button
+          type="button"
+          class="rs-btn rs-btn--primary"
+          :disabled="switchingId === 'zenoh_ros2'"
+          @click="activateSource('zenoh_ros2', { url: zenohRestUrl })"
+        >
+          {{ switchingId === 'zenoh_ros2' ? '连接中...' : '连接 Zenoh / ROS2' }}
+        </button>
+      </div>
+    </article>
+
+    <!-- 6. Protocol SDK Overview -->
     <article class="source-card source-card--sdk">
       <div class="card-top">
         <div class="card-title-row">
-          <span class="card-title">Zenoh / ROS2 DDS / SocketCAN 扩展协议</span>
+          <span class="card-title">ProtocolPlugin 协议适配总览</span>
           <span class="rs-badge rs-badge--warn">SDK READY</span>
         </div>
         <p class="card-desc">
-          ProtocolPlugin 扩展接口就绪：已注册 {{ pluginRegistry.protocols.value.length }} 个协议适配器，可按统一 RSB1 帧总线接入外部机器人栈。
+          ProtocolPlugin 扩展接口就绪：已注册 {{ pluginRegistry.protocols.value.length }} 个协议适配器，统一汇聚至 RSB1 帧总线。
         </p>
       </div>
       <div class="sdk-chips">
@@ -509,6 +622,20 @@ onMounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.dataset-fmt-badge {
+  flex-shrink: 0;
+}
+
+.local-path-box {
+  padding: 7px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 
 .dataset-meta {

@@ -12,13 +12,15 @@
 use std::f32::consts::PI as PI32;
 use std::f64::consts::PI;
 
+use rs_core::jpeg::encode_rgb24_to_jpeg;
 use rs_core::slam::{compute_ate_rpe, PoseGraph, PoseGraphEdge, PoseGraphNode, PoseGraphStats};
 use rs_core::store::ExtrinsicsConfig;
 use rs_core::tf::euler_zyx_deg_to_quat;
 use rs_core::voxel::VoxelHashMap;
 use rs_core::wire::{
-    default_entities, StudioMetrics, TelemetryTimelinePayload, TfBatchPayload, TfTransformWire,
-    TimelineMark, VlaActionStep, VlaVlmOverlayPayload, VlmBbox3D, VlmDetection2D,
+    default_entities, GaussianSplat, JointStatesPayload, NavGoal, StudioMetrics,
+    TelemetryTimelinePayload, TfBatchPayload, TfTransformWire, TimelineMark, VlaActionStep,
+    VlaVlmOverlayPayload, VlmBbox3D, VlmDetection2D, VIDEO_CODEC_JPEG,
 };
 
 use crate::traits::{AdapterEvent, DataSourceAdapter, TimelineCommand};
@@ -32,6 +34,16 @@ const VOXEL_SIZE_M: f32 = 0.12;
 const INITIAL_CHUNK_SIZE: usize = 8192;
 const CAM_W: usize = 320;
 const CAM_H: usize = 240;
+const SUB_CAM_W: usize = 240;
+const SUB_CAM_H: usize = 180;
+const JOINT_NAMES: [&str; 6] = [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
+];
 
 #[derive(Debug, Clone, Copy)]
 struct SceneBox {
@@ -58,8 +70,10 @@ struct TrajectorySample {
 pub struct SlamDemoAdapter {
     boxes: Vec<SceneBox>,
     pregen_voxels: Vec<[f32; 4]>,
+    pregen_splats: Vec<GaussianSplat>,
     streamed_voxel_cursor: usize,
     needs_map_reset: bool,
+    needs_splats_emit: bool,
     trajectory: Vec<TrajectorySample>,
     loop_closures: Vec<(usize, usize, f64, String)>, // (from_kf, to_kf, residual, label)
     marks: Vec<TimelineMark>,
@@ -73,6 +87,8 @@ pub struct SlamDemoAdapter {
     tf_count: u64,
     vla_count: u64,
     vla_prompt: String,
+    joint_override: Option<Vec<f32>>,
+    nav_goal: Option<NavGoal>,
     extrinsics: ExtrinsicsConfig,
 }
 
@@ -86,13 +102,16 @@ impl SlamDemoAdapter {
     pub fn new() -> Self {
         let boxes = build_campus_scene();
         let pregen_voxels = sample_campus_voxels(&boxes);
+        let pregen_splats = sample_campus_gaussian_splats(&boxes);
         let (trajectory, loop_closures, marks) = build_figure8_trajectory();
 
         Self {
             boxes,
             pregen_voxels,
+            pregen_splats,
             streamed_voxel_cursor: 0,
             needs_map_reset: true,
+            needs_splats_emit: true,
             trajectory,
             loop_closures,
             marks,
@@ -107,8 +126,14 @@ impl SlamDemoAdapter {
             vla_count: 0,
             vla_prompt: "Navigate courtyard under skybridge and inspect parked shuttle bay"
                 .to_string(),
+            joint_override: None,
+            nav_goal: None,
             extrinsics: ExtrinsicsConfig::default(),
         }
+    }
+
+    pub fn splat_count(&self) -> usize {
+        self.pregen_splats.len()
     }
 
     pub fn total_map_points(&self) -> usize {
@@ -326,48 +351,72 @@ impl SlamDemoAdapter {
     /// Renders a 320×240 RGB24 forward pinhole camera frame of the EXACT SAME campus primitives
     /// from the camera pose defined by default extrinsics relative to the LiDAR frame.
     fn render_synthetic_camera(&self, sample: &TrajectorySample) -> Vec<u8> {
-        let mut rgb = vec![0u8; CAM_W * CAM_H * 3];
-        let mut zbuf = vec![f32::INFINITY; CAM_W * CAM_H];
+        self.render_perspective_camera(
+            sample,
+            CAM_W,
+            CAM_H,
+            [
+                self.extrinsics.tx as f32,
+                self.extrinsics.ty as f32,
+                self.extrinsics.tz as f32,
+            ],
+            0.0,
+            0.0,
+            self.extrinsics.fx as f32,
+            self.extrinsics.fy as f32,
+        )
+    }
 
-        let fx = self.extrinsics.fx as f32;
-        let fy = self.extrinsics.fy as f32;
-        let cx = self.extrinsics.cx as f32;
-        let cy = self.extrinsics.cy as f32;
+    /// Renders a perspective pinhole camera at arbitrary resolution & mounting offset relative to LiDAR.
+    #[allow(clippy::too_many_arguments)]
+    fn render_perspective_camera(
+        &self,
+        sample: &TrajectorySample,
+        cam_w: usize,
+        cam_h: usize,
+        body_offset: [f32; 3],
+        yaw_offset: f32,
+        pitch_offset: f32,
+        fx: f32,
+        fy: f32,
+    ) -> Vec<u8> {
+        let mut rgb = vec![0u8; cam_w * cam_h * 3];
+        let mut zbuf = vec![f32::INFINITY; cam_w * cam_h];
 
-        // Camera position in world = lidar_pos + R_yaw * [tx, ty, tz]
-        let yaw = sample.yaw_rad as f32;
+        let cx = cam_w as f32 * 0.5;
+        let cy = cam_h as f32 * 0.5;
+
+        let base_yaw = sample.yaw_rad as f32;
+        let (sin_by, cos_by) = base_yaw.sin_cos();
+        let cam_wx = sample.est_pos[0] as f32 + cos_by * body_offset[0] - sin_by * body_offset[1];
+        let cam_wy = sample.est_pos[1] as f32 + sin_by * body_offset[0] + cos_by * body_offset[1];
+        let cam_wz = (sample.est_pos[2] as f32 + LIDAR_HEIGHT_M + body_offset[2]).max(0.25);
+
+        let yaw = base_yaw + yaw_offset;
         let (sin_y, cos_y) = yaw.sin_cos();
-        let tx = self.extrinsics.tx as f32;
-        let ty = self.extrinsics.ty as f32;
-        let tz = self.extrinsics.tz as f32;
-
-        let cam_wx = sample.est_pos[0] as f32 + cos_y * tx - sin_y * ty;
-        let cam_wy = sample.est_pos[1] as f32 + sin_y * tx + cos_y * ty;
-        let cam_wz = sample.est_pos[2] as f32 + LIDAR_HEIGHT_M + tz;
+        let (sin_p, cos_p) = pitch_offset.sin_cos();
 
         // 1. Sky gradient + perspective-correct courtyard ground plane (z = 0)
-        for py in 0..CAM_H {
+        let horizon_v = cy - fy * pitch_offset.tan();
+        for py in 0..cam_h {
             let v = py as f32 + 0.5;
-            if v < cy {
-                // Crisp dusk-to-steel architectural sky gradient
-                let t = (v / cy).clamp(0.0, 1.0);
+            if v < horizon_v {
+                let t = (v / horizon_v.max(1.0)).clamp(0.0, 1.0);
                 let r = (22.0 + 38.0 * t) as u8;
                 let g = (34.0 + 54.0 * t) as u8;
                 let b = (58.0 + 68.0 * t) as u8;
-                for px in 0..CAM_W {
-                    let o = (py * CAM_W + px) * 3;
+                for px in 0..cam_w {
+                    let o = (py * cam_w + px) * 3;
                     rgb[o] = r;
                     rgb[o + 1] = g;
                     rgb[o + 2] = b;
                 }
             } else {
-                // Ground plane ray: y_cam = (v - cy) / fy = -z_ros / x_ros -> depth = cam_wz * fy / (v - cy)
-                let dy = (v - cy).max(0.5);
+                let dy = (v - horizon_v).max(0.5);
                 let depth = cam_wz * fy / dy;
                 let fog = (1.0 - (depth / 45.0).clamp(0.0, 1.0)).powf(1.2);
-                for px in 0..CAM_W {
+                for px in 0..cam_w {
                     let x_cam = ((px as f32 + 0.5) - cx) * depth / fx;
-                    // ROS forward = depth, ROS left = -x_cam
                     let rx = depth;
                     let ry = -x_cam;
                     let gx = cam_wx + cos_y * rx - sin_y * ry;
@@ -381,7 +430,7 @@ impl SlamDemoAdapter {
                     let g = (30.0 + (base + 4.0 - 30.0) * fog) as u8;
                     let b = (40.0 + (base + 12.0 - 40.0) * fog) as u8;
 
-                    let idx = py * CAM_W + px;
+                    let idx = py * cam_w + px;
                     zbuf[idx] = depth;
                     let o = idx * 3;
                     rgb[o] = r;
@@ -396,21 +445,22 @@ impl SlamDemoAdapter {
             let dx = p[0] - cam_wx;
             let dy = p[1] - cam_wy;
             let dz = p[2] - cam_wz;
-            // Rotate into ROS camera frame (-yaw)
-            let rx = cos_y * dx + sin_y * dy;
+            let rx0 = cos_y * dx + sin_y * dy;
             let ry = -sin_y * dx + cos_y * dy;
-            let rz = dz;
+            let rz0 = dz;
+            // Apply camera pitch (positive pitch tilts nose down toward ground)
+            let rx = cos_p * rx0 - sin_p * rz0;
+            let rz = sin_p * rx0 + cos_p * rz0;
             [-ry, -rz, rx]
         };
 
-        // 2. Rasterize all visible faces of all SceneBoxes into the Z-buffer
         const FACE_INDICES: [[usize; 4]; 6] = [
-            [0, 1, 5, 4], // -Y
-            [2, 3, 7, 6], // +Y
-            [3, 0, 4, 7], // -X
-            [1, 2, 6, 5], // +X
-            [4, 5, 6, 7], // +Z (roof)
-            [3, 2, 1, 0], // -Z (underside of skybridge!)
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+            [1, 2, 6, 5],
+            [4, 5, 6, 7],
+            [3, 2, 1, 0],
         ];
         const FACE_SHADE: [f32; 6] = [0.76, 0.92, 0.68, 1.00, 1.08, 0.52];
 
@@ -427,7 +477,6 @@ impl SlamDemoAdapter {
             ];
             let corners_c: [[f32; 3]; 8] = corners_w.map(world_to_cam);
 
-            // Fast frustum rejection: if all corners are behind near plane, skip box
             if corners_c.iter().all(|c| c[2] <= 0.25) {
                 continue;
             }
@@ -445,11 +494,12 @@ impl SlamDemoAdapter {
                     corners_c[quad[2]],
                     corners_c[quad[3]],
                 ];
-                // Split quad into 2 triangles (0,1,2) and (0,2,3)
                 rasterize_clipped_tri(
                     [q[0], q[1], q[2]],
                     base_col,
                     b.windowed && fi < 4,
+                    cam_w,
+                    cam_h,
                     fx,
                     fy,
                     cx,
@@ -461,6 +511,8 @@ impl SlamDemoAdapter {
                     [q[0], q[2], q[3]],
                     base_col,
                     b.windowed && fi < 4,
+                    cam_w,
+                    cam_h,
                     fx,
                     fy,
                     cx,
@@ -472,6 +524,142 @@ impl SlamDemoAdapter {
         }
 
         rgb
+    }
+
+    /// Renders a true top-down bird's-eye view (`overhead_bev`) centered on the robot pose.
+    fn render_overhead_bev(&self, sample: &TrajectorySample, w: usize, h: usize) -> Vec<u8> {
+        let mut rgb = vec![0u8; w * h * 3];
+        let rx = sample.est_pos[0] as f32;
+        let ry = sample.est_pos[1] as f32;
+        let yaw = sample.yaw_rad as f32;
+        let (sy, cy) = yaw.sin_cos();
+        // 32m vertical span around the robot
+        let meters_per_px = 32.0 / (h as f32);
+        let half_w = w as f32 * 0.5;
+        let half_h = h as f32 * 0.5;
+
+        for py in 0..h {
+            // Up in image = robot forward (+X in local)
+            let local_fwd = (half_h - (py as f32 + 0.5)) * meters_per_px;
+            for px in 0..w {
+                // Right in image = robot right (-Y in ROS)
+                let local_left = (half_w - (px as f32 + 0.5)) * meters_per_px;
+                let wx = rx + cy * local_fwd - sy * local_left;
+                let wy = ry + sy * local_fwd + cy * local_left;
+
+                let tile_x = (wx / 2.4).rem_euclid(1.0);
+                let tile_y = (wy / 2.4).rem_euclid(1.0);
+                let is_seam = tile_x < 0.05 || tile_y < 0.05;
+                let mut col = if is_seam {
+                    [58u8, 66, 78]
+                } else {
+                    [30u8, 36, 46]
+                };
+
+                // Highest SceneBox roof covering (wx, wy)
+                let mut best_z = 0.0f32;
+                for b in &self.boxes {
+                    if wx >= b.min[0] && wx <= b.max[0] && wy >= b.min[1] && wy <= b.max[1] {
+                        if b.max[2] > best_z {
+                            best_z = b.max[2];
+                            let h_tint = (0.72 + (b.max[2] / 14.0).min(0.35)).min(1.08);
+                            col = [
+                                ((b.color[0] as f32) * h_tint).clamp(0.0, 255.0) as u8,
+                                ((b.color[1] as f32) * h_tint).clamp(0.0, 255.0) as u8,
+                                ((b.color[2] as f32) * h_tint).clamp(0.0, 255.0) as u8,
+                            ];
+                        }
+                    }
+                }
+
+                // Highlight robot chassis + forward arrow at image center
+                if local_fwd.abs() < 0.75 && local_left.abs() < 0.45 {
+                    col = if local_fwd > 0.3 {
+                        [72, 232, 180]
+                    } else {
+                        [56, 152, 248]
+                    };
+                }
+
+                // Highlight active nav goal beacon if set
+                if let Some(goal) = self.nav_goal {
+                    let gd = (wx - goal.x).hypot(wy - goal.y);
+                    if gd < 0.85 {
+                        col = [255, 196, 48];
+                    }
+                }
+
+                let o = (py * w + px) * 3;
+                rgb[o] = col[0];
+                rgb[o + 1] = col[1];
+                rgb[o + 2] = col[2];
+            }
+        }
+        rgb
+    }
+
+    /// Builds articulated 6-DoF `so101_arm` joint states (live animated or overridden via API).
+    fn build_joint_states(&self, sample: &TrajectorySample) -> JointStatesPayload {
+        let t = sample.ts_ns as f32 * 1e-9;
+        let positions = if let Some(ref ov) = self.joint_override {
+            let mut p = vec![0.0f32; 6];
+            for (i, dst) in p.iter_mut().enumerate() {
+                *dst = ov.get(i).copied().unwrap_or(0.0);
+            }
+            p
+        } else {
+            vec![
+                0.55 * (t * 0.45).sin(),
+                -0.35 + 0.28 * (t * 0.65).cos(),
+                0.75 + 0.32 * (t * 0.55).sin(),
+                -0.42 + 0.25 * (t * 0.80).cos(),
+                0.40 * (t * 0.90).sin(),
+                0.45 + 0.35 * (t * 0.50).sin().abs(),
+            ]
+        };
+        let velocities = if self.joint_override.is_some() {
+            vec![0.0; 6]
+        } else {
+            vec![
+                0.25 * (t * 0.45).cos(),
+                -0.18 * (t * 0.65).sin(),
+                0.18 * (t * 0.55).cos(),
+                -0.20 * (t * 0.80).sin(),
+                0.36 * (t * 0.90).cos(),
+                0.15 * (t * 0.50).cos(),
+            ]
+        };
+        let efforts = vec![
+            1.4 + 0.6 * positions[0].abs(),
+            3.2 + 1.1 * positions[1].cos().abs(),
+            2.1 + 0.8 * positions[2].sin().abs(),
+            0.9 + 0.3 * positions[3].abs(),
+            0.5 + 0.2 * positions[4].abs(),
+            0.4 + 0.7 * positions[5],
+        ];
+        // Simple 2-link planar+pan FK for end-effector target in base_link frame
+        let pan = positions[0];
+        let l1 = 0.24f32;
+        let l2 = 0.22f32;
+        let q1 = positions[1] + 1.1;
+        let q2 = positions[2];
+        let reach = l1 * q1.cos() + l2 * (q1 + q2).cos();
+        let ee_z = 0.92 + l1 * q1.sin() + l2 * (q1 + q2).sin();
+        let ee_target = [
+            0.22 + reach * pan.cos(),
+            reach * pan.sin(),
+            ee_z.clamp(0.45, 1.55),
+        ];
+
+        JointStatesPayload {
+            robot_id: "so101_arm".to_string(),
+            names: JOINT_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            positions,
+            velocities,
+            efforts,
+            ee_target,
+            nav_goal: self.nav_goal,
+        }
     }
 
     /// Builds live VLA/VLM semantic 3D bounding boxes, exact camera-projected 2D detections,
@@ -587,32 +775,68 @@ impl SlamDemoAdapter {
             }
         }
 
-        // 16-step VLA action chunk along future figure-8 trajectory (4 samples = 0.2s/step -> 3.2s horizon)
+        // 16-step VLA action chunk: steers dynamically toward nav_goal if set, else along figure-8!
         let mut action_chunk = Vec::with_capacity(16);
-        let step_stride = 4usize;
-        for step in 0..16u32 {
-            let idx = (sample_idx + (step as usize + 1) * step_stride) % POSE_SAMPLES;
-            let prev_idx = (idx + POSE_SAMPLES - 1) % POSE_SAMPLES;
-            let cur = self.trajectory[idx];
-            let prev = self.trajectory[prev_idx];
-            let mut dyaw = cur.yaw_rad - prev.yaw_rad;
-            while dyaw > PI {
-                dyaw -= 2.0 * PI;
+        if let Some(goal) = self.nav_goal {
+            let sx = sample.est_pos[0] as f32;
+            let sy = sample.est_pos[1] as f32;
+            let sz = sample.est_pos[2] as f32;
+            let dx = goal.x - sx;
+            let dy = goal.y - sy;
+            let dist = dx.hypot(dy).max(0.05);
+            let heading = dy.atan2(dx);
+            for step in 0..16u32 {
+                let frac = (step as f32 + 1.0) / 16.0;
+                // Smooth cubic ease-out blend toward the interactive nav goal
+                let ease = 1.0 - (1.0 - frac).powi(2);
+                let px = sx + dx * ease;
+                let py = sy + dy * ease;
+                let step_yaw = if step >= 12 { goal.yaw } else { heading };
+                let vx = (dist / 3.2).clamp(0.3, 2.2) * (1.0 - 0.55 * frac);
+                let mut dyaw = step_yaw - sample.yaw_rad as f32;
+                while dyaw > PI32 {
+                    dyaw -= 2.0 * PI32;
+                }
+                while dyaw < -PI32 {
+                    dyaw += 2.0 * PI32;
+                }
+                action_chunk.push(VlaActionStep {
+                    step,
+                    x: px,
+                    y: py,
+                    z: sz,
+                    yaw_rad: step_yaw,
+                    vx,
+                    yaw_rate: (dyaw * 0.4).clamp(-1.2, 1.2),
+                    gripper: 0.85,
+                });
             }
-            while dyaw < -PI {
-                dyaw += 2.0 * PI;
+        } else {
+            let step_stride = 4usize;
+            for step in 0..16u32 {
+                let idx = (sample_idx + (step as usize + 1) * step_stride) % POSE_SAMPLES;
+                let prev_idx = (idx + POSE_SAMPLES - 1) % POSE_SAMPLES;
+                let cur = self.trajectory[idx];
+                let prev = self.trajectory[prev_idx];
+                let mut dyaw = cur.yaw_rad - prev.yaw_rad;
+                while dyaw > PI {
+                    dyaw -= 2.0 * PI;
+                }
+                while dyaw < -PI {
+                    dyaw += 2.0 * PI;
+                }
+                let yaw_rate = (dyaw / 0.05) as f32;
+                action_chunk.push(VlaActionStep {
+                    step,
+                    x: cur.est_pos[0] as f32,
+                    y: cur.est_pos[1] as f32,
+                    z: cur.est_pos[2] as f32,
+                    yaw_rad: cur.yaw_rad as f32,
+                    vx: cur.speed_mps as f32,
+                    yaw_rate,
+                    gripper: if cur.degeneracy > 0.35 { 0.25 } else { 0.85 },
+                });
             }
-            let yaw_rate = (dyaw / 0.05) as f32;
-            action_chunk.push(VlaActionStep {
-                step,
-                x: cur.est_pos[0] as f32,
-                y: cur.est_pos[1] as f32,
-                z: cur.est_pos[2] as f32,
-                yaw_rad: cur.yaw_rad as f32,
-                vx: cur.speed_mps as f32,
-                yaw_rate,
-                gripper: if cur.degeneracy > 0.35 { 0.25 } else { 0.85 },
-            });
         }
 
         let phase = sample.ts_ns as f64 * 1e-9;
@@ -680,17 +904,110 @@ impl SlamDemoAdapter {
             });
         }
 
-        // Synthetic forward camera (~8-10Hz, always on first tick or on seek)
+        // Emit 3D Gaussian Splatting batch once on initial load / reset (~2,400 rich anisotropic splats)
+        if self.needs_splats_emit && !self.pregen_splats.is_empty() {
+            self.needs_splats_emit = false;
+            events.push(AdapterEvent::GaussianSplatBatch {
+                timestamp_ns: sample.ts_ns,
+                reset: true,
+                splats: self.pregen_splats.clone(),
+            });
+        }
+
+        // Articulated 6-DoF URDF Joint States (20Hz)
+        events.push(AdapterEvent::JointStates {
+            timestamp_ns: sample.ts_ns,
+            payload: self.build_joint_states(&sample),
+        });
+
+        // Multi-camera JPEG streams (~8-10Hz, always on first tick or seek) + legacy cam 0 RGB24
         if !include_map_chunk || self.tick_counter == 1 || self.tick_counter % 2 == 0 {
             self.cam_seq = self.cam_seq.wrapping_add(1);
             self.cam_count += 1;
-            let rgb24 = self.render_synthetic_camera(&sample);
+
+            // cam_id=0: front_wide (320x240)
+            let front_rgb = self.render_synthetic_camera(&sample);
+            let front_jpeg = encode_rgb24_to_jpeg(CAM_W as u32, CAM_H as u32, &front_rgb, 72);
+            events.push(AdapterEvent::CompressedVideoFrame {
+                timestamp_ns: sample.ts_ns,
+                cam_id: 0,
+                codec: VIDEO_CODEC_JPEG,
+                raw_kb: ((CAM_W * CAM_H * 3) / 1024) as u16,
+                width: CAM_W as u32,
+                height: CAM_H as u32,
+                frame_seq: self.cam_seq,
+                data: front_jpeg,
+            });
             events.push(AdapterEvent::CameraRgb24 {
                 timestamp_ns: sample.ts_ns,
                 width: CAM_W as u32,
                 height: CAM_H as u32,
                 frame_seq: self.cam_seq,
-                rgb24,
+                rgb24: front_rgb,
+            });
+
+            let sub_raw_kb = ((SUB_CAM_W * SUB_CAM_H * 3) / 1024) as u16;
+            // cam_id=1: wrist_left (240x180, left shoulder angled inward & slightly down)
+            let wl_rgb = self.render_perspective_camera(
+                &sample,
+                SUB_CAM_W,
+                SUB_CAM_H,
+                [0.32, 0.36, 0.14],
+                -0.38,
+                0.22,
+                180.0,
+                180.0,
+            );
+            let wl_jpeg =
+                encode_rgb24_to_jpeg(SUB_CAM_W as u32, SUB_CAM_H as u32, &wl_rgb, 70);
+            events.push(AdapterEvent::CompressedVideoFrame {
+                timestamp_ns: sample.ts_ns,
+                cam_id: 1,
+                codec: VIDEO_CODEC_JPEG,
+                raw_kb: sub_raw_kb,
+                width: SUB_CAM_W as u32,
+                height: SUB_CAM_H as u32,
+                frame_seq: self.cam_seq,
+                data: wl_jpeg,
+            });
+
+            // cam_id=2: wrist_right (240x180, right shoulder angled inward & slightly down)
+            let wr_rgb = self.render_perspective_camera(
+                &sample,
+                SUB_CAM_W,
+                SUB_CAM_H,
+                [0.32, -0.36, 0.14],
+                0.38,
+                0.22,
+                180.0,
+                180.0,
+            );
+            let wr_jpeg =
+                encode_rgb24_to_jpeg(SUB_CAM_W as u32, SUB_CAM_H as u32, &wr_rgb, 70);
+            events.push(AdapterEvent::CompressedVideoFrame {
+                timestamp_ns: sample.ts_ns,
+                cam_id: 2,
+                codec: VIDEO_CODEC_JPEG,
+                raw_kb: sub_raw_kb,
+                width: SUB_CAM_W as u32,
+                height: SUB_CAM_H as u32,
+                frame_seq: self.cam_seq,
+                data: wr_jpeg,
+            });
+
+            // cam_id=3: overhead_bev (240x180, true top-down bird's-eye view)
+            let bev_rgb = self.render_overhead_bev(&sample, SUB_CAM_W, SUB_CAM_H);
+            let bev_jpeg =
+                encode_rgb24_to_jpeg(SUB_CAM_W as u32, SUB_CAM_H as u32, &bev_rgb, 72);
+            events.push(AdapterEvent::CompressedVideoFrame {
+                timestamp_ns: sample.ts_ns,
+                cam_id: 3,
+                codec: VIDEO_CODEC_JPEG,
+                raw_kb: sub_raw_kb,
+                width: SUB_CAM_W as u32,
+                height: SUB_CAM_H as u32,
+                frame_seq: self.cam_seq,
+                data: bev_jpeg,
             });
 
             // Live VLA/VLM overlay (~10Hz = every ~100ms, always on tick 1 or seek)
@@ -786,6 +1103,7 @@ impl DataSourceAdapter for SlamDemoAdapter {
                 self.cursor_ns = 0;
                 self.streamed_voxel_cursor = 0;
                 self.needs_map_reset = true;
+                self.needs_splats_emit = true;
                 self.build_snapshot_events(true)
             }
         }
@@ -853,6 +1171,50 @@ impl DataSourceAdapter for SlamDemoAdapter {
             timestamp_ns: self.trajectory[idx].ts_ns,
             payload: self.build_vla_vlm_overlay(idx),
         })
+    }
+
+    fn set_joint_targets(
+        &mut self,
+        positions: Vec<f32>,
+        _names: Option<Vec<String>>,
+    ) -> Option<AdapterEvent> {
+        if positions.is_empty() {
+            self.joint_override = None;
+        } else {
+            self.joint_override = Some(positions);
+        }
+        let idx = self.sample_idx_for_cursor();
+        let sample = self.trajectory[idx];
+        Some(AdapterEvent::JointStates {
+            timestamp_ns: sample.ts_ns,
+            payload: self.build_joint_states(&sample),
+        })
+    }
+
+    fn set_nav_goal(&mut self, goal: NavGoal) -> Vec<AdapterEvent> {
+        self.nav_goal = Some(goal);
+        let idx = self.sample_idx_for_cursor();
+        let sample = self.trajectory[idx];
+        self.marks.push(TimelineMark {
+            ts_ns: sample.ts_ns,
+            label: format!("nav_goal ({:.1}, {:.1})", goal.x, goal.y),
+            kind: "mark".to_string(),
+        });
+        self.vla_count += 1;
+        vec![
+            AdapterEvent::JointStates {
+                timestamp_ns: sample.ts_ns,
+                payload: self.build_joint_states(&sample),
+            },
+            AdapterEvent::VlaVlmOverlay {
+                timestamp_ns: sample.ts_ns,
+                payload: self.build_vla_vlm_overlay(idx),
+            },
+            AdapterEvent::TelemetryAndTimeline {
+                timestamp_ns: sample.ts_ns,
+                payload: self.telemetry(),
+            },
+        ]
     }
 }
 
@@ -1295,6 +1657,138 @@ fn sample_campus_voxels(boxes: &[SceneBox]) -> Vec<[f32; 4]> {
     voxels
 }
 
+/// Samples ~2,400 richly colored anisotropic 3D Gaussian Splats covering the campus buildings,
+/// greenery/trees, skybridge, central sculptures, and parked shuttles.
+fn sample_campus_gaussian_splats(boxes: &[SceneBox]) -> Vec<GaussianSplat> {
+    let mut splats = Vec::with_capacity(2600);
+
+    // 1. Subtle courtyard ground discs (~225 flat anisotropic splats)
+    for gx_i in -7..=7 {
+        for gy_i in -7..=7 {
+            let x = gx_i as f32 * 3.0;
+            let y = gy_i as f32 * 3.0;
+            let checker = ((gx_i + gy_i) & 1) == 0;
+            let (r, g, b) = if checker {
+                (0.20, 0.25, 0.32)
+            } else {
+                (0.26, 0.31, 0.39)
+            };
+            splats.push([x, y, 0.03, 1.55, 1.55, 0.06, 0.0, 0.0, 0.0, 1.0, r, g, b, 0.72]);
+        }
+    }
+
+    // 2. Anisotropic surface & volumetric splats for every architectural SceneBox
+    for (bi, b) in boxes.iter().enumerate() {
+        let dx = (b.max[0] - b.min[0]).max(0.2);
+        let dy = (b.max[1] - b.min[1]).max(0.2);
+        let dz = (b.max[2] - b.min[2]).max(0.2);
+
+        let base_r = (b.color[0] as f32) / 255.0;
+        let base_g = (b.color[1] as f32) / 255.0;
+        let base_b = (b.color[2] as f32) / 255.0;
+
+        // Pick density proportional to surface area, targeting ~2,400 total splats across the campus
+        let area = 2.0 * (dx * dy + dx * dz + dy * dz);
+        let spacing = if area > 300.0 {
+            2.35
+        } else if area > 80.0 {
+            1.45
+        } else if area > 20.0 {
+            0.85
+        } else {
+            0.55
+        };
+
+        let nx = ((dx / spacing).ceil() as usize).clamp(1, 14);
+        let ny = ((dy / spacing).ceil() as usize).clamp(1, 14);
+        let nz = ((dz / spacing).ceil() as usize).clamp(1, 7);
+
+        let sx_face = (dx / nx as f32) * 0.62;
+        let sy_face = (dy / ny as f32) * 0.62;
+        let sz_face = (dz / nz as f32) * 0.62;
+        let is_foliage = b.color[1] > b.color[0].saturating_add(30) && b.color[1] > b.color[2];
+
+        // -Y and +Y faces
+        for ix in 0..nx {
+            let x = b.min[0] + (ix as f32 + 0.5) * (dx / nx as f32);
+            for iz in 0..nz {
+                let z = b.min[2] + (iz as f32 + 0.5) * (dz / nz as f32);
+                let glass = b.windowed && (iz % 2 == 0) && (ix % 2 == 1);
+                let (r, g, bl) = if glass {
+                    (0.26, 0.54, 0.78)
+                } else if is_foliage {
+                    let jitter = (((bi + ix * 7 + iz * 13) % 7) as f32 - 3.0) * 0.03;
+                    ((base_r + jitter).clamp(0.1, 0.9), (base_g + jitter).clamp(0.2, 0.95), base_b)
+                } else {
+                    (base_r, base_g, base_b)
+                };
+                let thick = if is_foliage { sy_face } else { (sy_face * 0.35).clamp(0.12, 0.45) };
+                splats.push([x, b.min[1], z, sx_face, thick, sz_face, 0.0, 0.0, 0.0, 1.0, r, g, bl, 0.88]);
+                splats.push([x, b.max[1], z, sx_face, thick, sz_face, 0.0, 0.0, 0.0, 1.0, r * 0.95, g * 0.96, bl * 1.02, 0.88]);
+            }
+        }
+
+        // -X and +X faces
+        for iy in 0..ny {
+            let y = b.min[1] + (iy as f32 + 0.5) * (dy / ny as f32);
+            for iz in 0..nz {
+                let z = b.min[2] + (iz as f32 + 0.5) * (dz / nz as f32);
+                let glass = b.windowed && (iz % 2 == 0) && (iy % 2 == 1);
+                let (r, g, bl) = if glass {
+                    (0.28, 0.58, 0.82)
+                } else {
+                    (base_r * 0.92, base_g * 0.94, base_b * 0.98)
+                };
+                let thick = if is_foliage { sx_face } else { (sx_face * 0.35).clamp(0.12, 0.45) };
+                splats.push([b.min[0], y, z, thick, sy_face, sz_face, 0.0, 0.0, 0.0, 1.0, r, g, bl, 0.86]);
+                splats.push([b.max[0], y, z, thick, sy_face, sz_face, 0.0, 0.0, 0.0, 1.0, r * 1.04, g * 1.03, bl, 0.86]);
+            }
+        }
+
+        // Roof (+Z) cap splats
+        let rnx = (nx / 2).max(1);
+        let rny = (ny / 2).max(1);
+        let rsx = (dx / rnx as f32) * 0.65;
+        let rsy = (dy / rny as f32) * 0.65;
+        for ix in 0..rnx {
+            let x = b.min[0] + (ix as f32 + 0.5) * (dx / rnx as f32);
+            for iy in 0..rny {
+                let y = b.min[1] + (iy as f32 + 0.5) * (dy / rny as f32);
+                splats.push([
+                    x,
+                    y,
+                    b.max[2],
+                    rsx,
+                    rsy,
+                    0.22,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    (base_r * 1.08).min(1.0),
+                    (base_g * 1.08).min(1.0),
+                    (base_b * 1.08).min(1.0),
+                    0.90,
+                ]);
+            }
+        }
+    }
+
+    // Cap cleanly around ~2,400 splats if scene sampling overshoots
+    if splats.len() > 2600 {
+        let stride = (splats.len() as f32) / 2400.0;
+        let mut thinned = Vec::with_capacity(2400);
+        for i in 0..2400 {
+            let idx = ((i as f32) * stride) as usize;
+            if let Some(&s) = splats.get(idx) {
+                thinned.push(s);
+            }
+        }
+        return thinned;
+    }
+    splats
+}
+
 fn build_figure8_trajectory() -> (
     Vec<TrajectorySample>,
     Vec<(usize, usize, f64, String)>,
@@ -1393,6 +1887,8 @@ fn rasterize_clipped_tri(
     tri: [[f32; 3]; 3],
     color: [u8; 3],
     windowed: bool,
+    cam_w: usize,
+    cam_h: usize,
     fx: f32,
     fy: f32,
     cx: f32,
@@ -1437,6 +1933,8 @@ fn rasterize_clipped_tri(
         [clipped[0], clipped[1], clipped[2]],
         color,
         windowed,
+        cam_w,
+        cam_h,
         fx,
         fy,
         cx,
@@ -1449,6 +1947,8 @@ fn rasterize_clipped_tri(
             [clipped[0], clipped[2], clipped[3]],
             color,
             windowed,
+            cam_w,
+            cam_h,
             fx,
             fy,
             cx,
@@ -1464,6 +1964,8 @@ fn rasterize_screen_tri(
     tri: [[f32; 3]; 3],
     color: [u8; 3],
     windowed: bool,
+    cam_w: usize,
+    cam_h: usize,
     fx: f32,
     fy: f32,
     cx: f32,
@@ -1482,9 +1984,9 @@ fn rasterize_screen_tri(
     let inv_area = 1.0 / area;
 
     let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as i32;
-    let max_x = p0[0].max(p1[0]).max(p2[0]).ceil().min((CAM_W - 1) as f32) as i32;
+    let max_x = p0[0].max(p1[0]).max(p2[0]).ceil().min((cam_w - 1) as f32) as i32;
     let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as i32;
-    let max_y = p0[1].max(p1[1]).max(p2[1]).ceil().min((CAM_H - 1) as f32) as i32;
+    let max_y = p0[1].max(p1[1]).max(p2[1]).ceil().min((cam_h - 1) as f32) as i32;
     if min_x > max_x || min_y > max_y {
         return;
     }
@@ -1509,7 +2011,7 @@ fn rasterize_screen_tri(
                 continue;
             }
             let z = 1.0 / inv_z;
-            let idx = (py as usize) * CAM_W + (px as usize);
+            let idx = (py as usize) * cam_w + (px as usize);
             if z < zbuf[idx] {
                 zbuf[idx] = z;
                 let fog = (1.0 - (z / 52.0).clamp(0.0, 0.72)).max(0.28);

@@ -6,3 +6,5 @@ edition.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+ruzstd = "0.7"
+lz4_flex = "0.11"

@@ -12,16 +12,16 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use rs_core::dataset::{
-    align_trajectories_se3, associate_tum_trajectories, parse_kitti_bin_bytes,
-    parse_kitti_poses_str, parse_pcd_bytes, parse_ply_bytes, parse_tum_poses_str,
-    OpenDatasetSummary, ParsedPointCloud,
+    align_trajectories_se3, associate_tum_trajectories, is_gaussian_ply_bytes,
+    parse_gaussian_ply_bytes, parse_kitti_bin_bytes, parse_kitti_poses_str, parse_pcd_bytes,
+    parse_ply_bytes, parse_tum_poses_str, OpenDatasetSummary, ParsedPointCloud,
 };
 use rs_core::mcap_reader::McapRecording;
 use rs_core::slam::{compute_ate_rpe, PoseGraph, PoseGraphEdge, PoseGraphNode, PoseGraphStats};
 use rs_core::tf::euler_zyx_to_quat;
 use rs_core::wire::{
-    default_entities, StudioMetrics, TelemetryTimelinePayload, TfBatchPayload, TfTransformWire,
-    TimelineMark, VlaActionStep, VlaVlmOverlayPayload, VlmBbox3D,
+    default_entities, GaussianSplat, StudioMetrics, TelemetryTimelinePayload, TfBatchPayload,
+    TfTransformWire, TimelineMark, VlaActionStep, VlaVlmOverlayPayload, VlmBbox3D,
 };
 
 use crate::mcap_source::McapReplayAdapter;
@@ -42,6 +42,8 @@ struct PointCloudDataset {
     name: String,
     format: String,
     points: Vec<[f32; 4]>,
+    gaussian_splats: Option<Vec<GaussianSplat>>,
+    needs_splats_emit: bool,
     valid_points: usize,
     min_xyz: [f32; 3],
     max_xyz: [f32; 3],
@@ -128,12 +130,20 @@ impl OpenDatasetAdapter {
             "pcd" | "ply" | "bin" => {
                 let bytes = fs::read(path)
                     .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-                let parsed = match ext.as_str() {
-                    "pcd" => parse_pcd_bytes(&bytes)?,
-                    "ply" => parse_ply_bytes(&bytes)?,
-                    _ => parse_kitti_bin_bytes(&bytes)?,
+                let (parsed, splats) = match ext.as_str() {
+                    "pcd" => (parse_pcd_bytes(&bytes)?, None),
+                    "ply" => {
+                        let parsed = parse_ply_bytes(&bytes)?;
+                        let sp = if is_gaussian_ply_bytes(&bytes) {
+                            parse_gaussian_ply_bytes(&bytes).ok()
+                        } else {
+                            None
+                        };
+                        (parsed, sp)
+                    }
+                    _ => (parse_kitti_bin_bytes(&bytes)?, None),
                 };
-                Ok(Self::from_parsed_pointcloud(filename, parsed))
+                Ok(Self::from_parsed_pointcloud_with_splats(filename, parsed, splats))
             }
             "txt" => {
                 let est_text = fs::read_to_string(path)
@@ -197,7 +207,12 @@ impl OpenDatasetAdapter {
             }
             "ply" => {
                 let parsed = parse_ply_bytes(bytes)?;
-                Self::from_parsed_pointcloud(clean_name.clone(), parsed)
+                let splats = if is_gaussian_ply_bytes(bytes) {
+                    parse_gaussian_ply_bytes(bytes).ok()
+                } else {
+                    None
+                };
+                Self::from_parsed_pointcloud_with_splats(clean_name.clone(), parsed, splats)
             }
             "bin" => {
                 let parsed = parse_kitti_bin_bytes(bytes)?;
@@ -317,6 +332,14 @@ impl OpenDatasetAdapter {
     }
 
     fn from_parsed_pointcloud(name: String, parsed: ParsedPointCloud) -> Self {
+        Self::from_parsed_pointcloud_with_splats(name, parsed, None)
+    }
+
+    fn from_parsed_pointcloud_with_splats(
+        name: String,
+        parsed: ParsedPointCloud,
+        raw_splats: Option<Vec<GaussianSplat>>,
+    ) -> Self {
         // Preserve exact 1:1 metric scale; rigidly translate XY center to (0,0) and floor min_z to 0.0
         // so both room scans (z in [-1.35, 1.71]) and LMS400 tabletop scans (z in [-1.92, -1.02])
         // sit cleanly above the ground grid with zero geometric distortion.
@@ -340,6 +363,16 @@ impl OpenDatasetAdapter {
             points.push(q);
         }
 
+        let gaussian_splats = raw_splats.map(|mut sp| {
+            for s in &mut sp {
+                s[0] -= cx;
+                s[1] -= cy;
+                s[2] -= z_shift;
+            }
+            sp
+        });
+        let splat_count = gaussian_splats.as_ref().map_or(0, Vec::len);
+
         let parse_info = json!({
             "name": name,
             "category": "pointcloud",
@@ -347,6 +380,7 @@ impl OpenDatasetAdapter {
             "total_points": parsed.total_points,
             "valid_points": parsed.valid_points,
             "nan_filtered": parsed.nan_filtered,
+            "gaussian_splats": splat_count,
             "raw_min_xyz": parsed.min_xyz,
             "raw_max_xyz": parsed.max_xyz,
             "framed_min_xyz": min_xyz,
@@ -357,6 +391,8 @@ impl OpenDatasetAdapter {
             name: name.clone(),
             format: parsed.format,
             points,
+            needs_splats_emit: gaussian_splats.is_some(),
+            gaussian_splats,
             valid_points: parsed.valid_points,
             min_xyz,
             max_xyz,
@@ -857,6 +893,17 @@ impl PointCloudDataset {
                     reset_map: reset,
                     voxel_size_mm: 1, // Lossless exact point cloud signal
                     points: self.points[start..end].to_vec(),
+                });
+            }
+        }
+
+        if self.needs_splats_emit {
+            self.needs_splats_emit = false;
+            if let Some(ref splats) = self.gaussian_splats {
+                events.push(AdapterEvent::GaussianSplatBatch {
+                    timestamp_ns: self.cursor_ns,
+                    reset: true,
+                    splats: splats.clone(),
                 });
             }
         }
@@ -1446,5 +1493,12 @@ impl DataSourceAdapter for OpenDatasetAdapter {
 
     fn last_parse_info(&self) -> Option<Value> {
         Some(self.parse_info.clone())
+    }
+
+    fn current_mcap_recording(&self) -> Option<&McapRecording> {
+        match &self.inner {
+            InnerMode::Mcap(mc) => Some(mc.recording()),
+            _ => None,
+        }
     }
 }

@@ -5,6 +5,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use rs_core::cdr::{
+    decode_compressed_image_cdr, decode_joint_state_cdr, decode_laserscan_cdr, decode_odometry_cdr,
+    decode_pointcloud2_cdr, decode_tf_message_cdr,
+};
 use rs_core::mcap_reader::{
     decode_foxglove_pointcloud_json, decode_foxglove_raw_image_json, read_kitti_lidar_bin,
     read_ppm_p6, McapMessage, McapRecording,
@@ -13,8 +17,8 @@ use rs_core::slam::{PoseGraph, PoseGraphEdge, PoseGraphNode, PoseGraphStats};
 use rs_core::tf::{euler_zyx_deg_to_quat, quat_to_euler_zyx, TransformSe3};
 use rs_core::voxel::VoxelHashMap;
 use rs_core::wire::{
-    default_entities, StudioMetrics, TelemetryTimelinePayload, TfBatchPayload, TfTransformWire,
-    TimelineMark,
+    default_entities, JointStatesPayload, StudioMetrics, TelemetryTimelinePayload, TfBatchPayload,
+    TfTransformWire, TimelineMark, VIDEO_CODEC_JPEG,
 };
 
 use crate::traits::{AdapterEvent, DataSourceAdapter, TimelineCommand};
@@ -41,6 +45,8 @@ pub struct McapReplayAdapter {
     gps_origin: Option<(f64, f64, f64)>,
     pose_nodes: Vec<PoseGraphNode>,
     pose_edges: Vec<PoseGraphEdge>,
+    latest_joint_states: Option<JointStatesPayload>,
+    latest_compressed_img: Option<(u64, Vec<u8>)>,
     cam_seq: u32,
     scan_count: u64,
     cam_count: u64,
@@ -95,6 +101,8 @@ impl McapReplayAdapter {
             gps_origin: None,
             pose_nodes: Vec::new(),
             pose_edges: Vec::new(),
+            latest_joint_states: None,
+            latest_compressed_img: None,
             cam_seq: 0,
             scan_count: 0,
             cam_count: 0,
@@ -121,6 +129,8 @@ impl McapReplayAdapter {
         self.gps_origin = None;
         self.pose_nodes.clear();
         self.pose_edges.clear();
+        self.latest_joint_states = None;
+        self.latest_compressed_img = None;
         self.scan_count = 0;
         self.cam_count = 0;
         self.tf_count = 0;
@@ -196,6 +206,25 @@ impl McapReplayAdapter {
                 rgb24: rgb,
             });
         }
+        if let Some((ts, jpeg)) = self.latest_compressed_img.clone() {
+            self.cam_seq = self.cam_seq.wrapping_add(1);
+            events.push(AdapterEvent::CompressedVideoFrame {
+                timestamp_ns: ts,
+                cam_id: 0,
+                codec: VIDEO_CODEC_JPEG,
+                raw_kb: 225,
+                width: 320,
+                height: 240,
+                frame_seq: self.cam_seq,
+                data: jpeg,
+            });
+        }
+        if let Some(js) = self.latest_joint_states.clone() {
+            events.push(AdapterEvent::JointStates {
+                timestamp_ns: clamped,
+                payload: js,
+            });
+        }
         events.push(AdapterEvent::TelemetryAndTimeline {
             timestamp_ns: clamped,
             payload: self.telemetry(),
@@ -256,13 +285,23 @@ impl McapReplayAdapter {
         }
     }
 
-    /// Processes one MCAP message, updating internal kinematic & voxel state.
+    /// Processes one MCAP message (supporting both Foxglove JSON and ROS 2 CDR channels),
+    /// updating internal kinematic, joint, image & voxel state.
     /// Returns `(Option<sensor_scan_points>, Option<(w, h, rgb24)>)`.
     fn ingest_message(
         &mut self,
         msg: &McapMessage,
         bulk_mode: bool,
     ) -> (Option<Vec<[f32; 4]>>, Option<(u32, u32, Vec<u8>)>) {
+        let encoding = self
+            .rec
+            .channel_encoding(msg.channel_id)
+            .unwrap_or("json")
+            .to_ascii_lowercase();
+        if encoding == "cdr" {
+            return self.ingest_cdr_message(msg, bulk_mode);
+        }
+
         let Ok(val) = serde_json::from_slice::<Value>(&msg.data) else {
             return (None, None);
         };
@@ -433,6 +472,94 @@ impl McapReplayAdapter {
         }
     }
 
+    fn ingest_cdr_message(
+        &mut self,
+        msg: &McapMessage,
+        bulk_mode: bool,
+    ) -> (Option<Vec<[f32; 4]>>, Option<(u32, u32, Vec<u8>)>) {
+        let schema = self
+            .rec
+            .schema_name_for_channel(msg.channel_id)
+            .unwrap_or("");
+        let topic = msg.topic.as_str();
+
+        if schema == "sensor_msgs/msg/PointCloud2" || topic.contains("point") || topic.contains("lidar") {
+            if let Ok(pts) = decode_pointcloud2_cdr(&msg.data) {
+                self.scan_count += 1;
+                let base_tf = self.current_base_tf();
+                let lift_z = (self.lift_mm * 0.001) as f32 + 0.85;
+                let world_pts: Vec<[f32; 4]> = pts
+                    .iter()
+                    .map(|p| {
+                        let w = base_tf.transform_point([p[0], p[1], p[2] + lift_z]);
+                        [w[0], w[1], w[2], p[3]]
+                    })
+                    .collect();
+                if bulk_mode {
+                    self.voxel_map.insert_points_bulk(&world_pts);
+                } else {
+                    self.voxel_map.insert_points(&world_pts);
+                }
+                return (Some(pts), None);
+            }
+        } else if schema == "sensor_msgs/msg/LaserScan" || topic.contains("scan") {
+            if let Ok(pts) = decode_laserscan_cdr(&msg.data) {
+                self.scan_count += 1;
+                let base_tf = self.current_base_tf();
+                let world_pts: Vec<[f32; 4]> = pts
+                    .iter()
+                    .map(|p| {
+                        let w = base_tf.transform_point([p[0], p[1], p[2] + 0.35]);
+                        [w[0], w[1], w[2], p[3]]
+                    })
+                    .collect();
+                if bulk_mode {
+                    self.voxel_map.insert_points_bulk(&world_pts);
+                } else {
+                    self.voxel_map.insert_points(&world_pts);
+                }
+                return (Some(pts), None);
+            }
+        } else if schema == "tf2_msgs/msg/TFMessage" || topic == "/tf" || topic == "/tf_static" {
+            if let Ok(tf) = decode_tf_message_cdr(&msg.data) {
+                for item in &tf.transforms {
+                    if item.child == "base_link" {
+                        self.odom_x = item.t[0];
+                        self.odom_y = item.t[1];
+                        self.odom_z = item.t[2];
+                        let (yaw, _, _) = quat_to_euler_zyx(item.q);
+                        self.yaw_rad = yaw;
+                    } else if item.child == "lift" {
+                        self.lift_mm = item.t[2] * 1000.0;
+                    }
+                }
+                self.tf_count += 1;
+                self.maybe_push_pose_node(msg.log_time_ns);
+            }
+        } else if schema == "nav_msgs/msg/Odometry" || topic.contains("odom") {
+            if let Ok((x, y, z, yaw, vx, _vy, wz)) = decode_odometry_cdr(&msg.data) {
+                self.odom_x = x;
+                self.odom_y = y;
+                self.odom_z = z;
+                self.yaw_rad = yaw;
+                self.metrics.speed_mps = vx;
+                self.metrics.steering_deg = wz.to_degrees().clamp(-32.0, 32.0);
+                self.tf_count += 1;
+                self.maybe_push_pose_node(msg.log_time_ns);
+            }
+        } else if schema == "sensor_msgs/msg/JointState" || topic.contains("joint") {
+            if let Ok(js) = decode_joint_state_cdr(&msg.data) {
+                self.latest_joint_states = Some(js);
+            }
+        } else if schema == "sensor_msgs/msg/CompressedImage" || topic.contains("compressed") {
+            if let Ok((_fmt, bytes)) = decode_compressed_image_cdr(&msg.data) {
+                self.cam_count += 1;
+                self.latest_compressed_img = Some((msg.log_time_ns, bytes));
+            }
+        }
+        (None, None)
+    }
+
     fn maybe_push_pose_node(&mut self, ts_ns: u64) {
         let should_add = self.pose_nodes.last().map_or(true, |last| {
             let dx = self.odom_x - last.x;
@@ -547,6 +674,25 @@ impl DataSourceAdapter for McapReplayAdapter {
                     rgb24: rgb,
                 });
             }
+            if let Some((ts, jpeg)) = self.latest_compressed_img.take() {
+                self.cam_seq = self.cam_seq.wrapping_add(1);
+                events.push(AdapterEvent::CompressedVideoFrame {
+                    timestamp_ns: ts,
+                    cam_id: 0,
+                    codec: VIDEO_CODEC_JPEG,
+                    raw_kb: 225,
+                    width: 320,
+                    height: 240,
+                    frame_seq: self.cam_seq,
+                    data: jpeg,
+                });
+            }
+            if let Some(js) = self.latest_joint_states.clone() {
+                events.push(AdapterEvent::JointStates {
+                    timestamp_ns: self.cursor_ns,
+                    payload: js,
+                });
+            }
         }
         events.push(AdapterEvent::TelemetryAndTimeline {
             timestamp_ns: self.cursor_ns,
@@ -644,6 +790,10 @@ impl DataSourceAdapter for McapReplayAdapter {
             metrics,
             entities,
         }
+    }
+
+    fn current_mcap_recording(&self) -> Option<&McapRecording> {
+        Some(&self.rec)
     }
 }
 

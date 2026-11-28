@@ -1,0 +1,14 @@
+[package]
+name = "robostudio-desktop"
+version = "0.3.0"
+edition = "2021"
+description = "RoboStudio Native Desktop Shell (Tauri 2.0) with embedded rs-server"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rs-server = { path = "../crates/rs-server" }

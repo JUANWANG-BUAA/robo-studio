@@ -29,7 +29,9 @@ fn print_usage() {
            --simplecar-foxglove <URL>    SimpleCar Foxglove WS URL (default: ws://127.0.0.1:8765)\n\
            --mcap-dir <DIR>              Directory containing MCAP recordings\n\
            --dataset-dir <DIR>           Directory containing open-source robotics datasets\n\
-           --source <ID>                 Initial source: slam_demo | open_dataset | foxglove_ws | mcap_replay\n\
+           --exports-dir <DIR>           Directory for exported episode slices (.mcap / .jsonl)\n\
+           --plugins-dir <DIR>           Directory for persistent DIY plugin manifests (.json)\n\
+           --source <ID>                 Initial source: slam_demo | open_dataset | foxglove_ws | mcap_replay | zenoh_ros2_dds\n\
            -h, --help                    Show this help message",
         env!("CARGO_PKG_VERSION")
     );
@@ -112,6 +114,24 @@ fn main() {
                     cfg.dataset_dir = PathBuf::from(v);
                 } else {
                     eprintln!("error: --dataset-dir requires a value");
+                    process::exit(2);
+                }
+            }
+            "--exports-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.exports_dir = PathBuf::from(v);
+                } else {
+                    eprintln!("error: --exports-dir requires a value");
+                    process::exit(2);
+                }
+            }
+            "--plugins-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.plugins_dir = PathBuf::from(v);
+                } else {
+                    eprintln!("error: --plugins-dir requires a value");
                     process::exit(2);
                 }
             }

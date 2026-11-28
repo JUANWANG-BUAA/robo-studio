@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RoboStudio",
+  "version": "0.3.0",
+  "identifier": "dev.robostudio.desktop",
+  "build": {
+    "beforeDevCommand": "cd ../studio-web && npm run dev",
+    "devUrl": "http://127.0.0.1:5174",
+    "beforeBuildCommand": "cd ../studio-web && npm run build",
+    "frontendDist": "../studio-web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "RoboStudio — Multimodal Robotics Workbench",
+        "width": 1520,
+        "height": 960,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "fileAssociations": [
+      {
+        "ext": ["mcap"],
+        "name": "MCAP Robotics Recording",
+        "description": "MCAP v0 ROS 2 / Foxglove robotics recording",
+        "mimeType": "application/x-mcap"
+      },
+      {
+        "ext": ["pcd"],
+        "name": "Point Cloud Data",
+        "description": "PCL Point Cloud Data v0.7",
+        "mimeType": "application/octet-stream"
+      },
+      {
+        "ext": ["ply"],
+        "name": "PLY Point Cloud / 3D Gaussian Splat",
+        "description": "Stanford PLY vertex cloud or 3DGS model",
+        "mimeType": "application/octet-stream"
+      },
+      {
+        "ext": ["urdf"],
+        "name": "Unified Robot Description Format",
+        "description": "ROS URDF kinematic robot model",
+        "mimeType": "application/xml"
+      }
+    ]
+  }
+}

@@ -21,8 +21,35 @@ pub const MSG_POSE_GRAPH: u8 = 0x04;
 pub const MSG_CAMERA_RGB24: u8 = 0x05;
 pub const MSG_TELEMETRY_TIMELINE: u8 = 0x06;
 pub const MSG_VLA_VLM_OVERLAY: u8 = 0x07;
+pub const MSG_COMPRESSED_VIDEO_FRAME: u8 = 0x08;
+pub const MSG_JOINT_STATES: u8 = 0x09;
+pub const MSG_GAUSSIAN_SPLAT_BATCH: u8 = 0x0A;
 
 pub const VOXEL_FLAG_RESET_MAP: u8 = 0x01;
+pub const SPLAT_FLAG_RESET: u8 = 0x01;
+pub const VIDEO_CODEC_JPEG: u8 = 0;
+
+/// 14 × f32 LE (`56` bytes): `[cx, cy, cz, sx, sy, sz, qx, qy, qz, qw, r, g, b, opacity]`.
+pub type GaussianSplat = [f32; 14];
+pub const GAUSSIAN_SPLAT_STRIDE_BYTES: usize = 56;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct NavGoal {
+    pub x: f32,
+    pub y: f32,
+    pub yaw: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct JointStatesPayload {
+    pub robot_id: String,
+    pub names: Vec<String>,
+    pub positions: Vec<f32>,
+    pub velocities: Vec<f32>,
+    pub efforts: Vec<f32>,
+    pub ee_target: [f32; 3],
+    pub nav_goal: Option<NavGoal>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct VlmDetection2D {
@@ -261,6 +288,28 @@ pub enum RsbMessage {
         seq: u32,
         payload: VlaVlmOverlayPayload,
     },
+    CompressedVideoFrame {
+        timestamp_ns: u64,
+        seq: u32,
+        cam_id: u8,
+        codec: u8,
+        raw_kb: u16,
+        width: u32,
+        height: u32,
+        frame_seq: u32,
+        data: Vec<u8>,
+    },
+    JointStates {
+        timestamp_ns: u64,
+        seq: u32,
+        payload: JointStatesPayload,
+    },
+    GaussianSplatBatch {
+        timestamp_ns: u64,
+        seq: u32,
+        reset: bool,
+        splats: Vec<GaussianSplat>,
+    },
 }
 
 fn write_base_header(out: &mut Vec<u8>, msg_type: u8, timestamp_ns: u64, seq: u32) {
@@ -411,6 +460,81 @@ pub fn decode_vla_vlm_overlay(bytes: &[u8]) -> Result<(u64, u32, VlaVlmOverlayPa
     }
 }
 
+/// Encodes `0x08 CompressedVideoFrame`.
+///
+/// Layout:
+/// - `[0..20]`: standard RSB1 base header (`msg_type = 0x08`)
+/// - `[20]`: `cam_id: u8`
+/// - `[21]`: `codec: u8` (`0 = jpeg`)
+/// - `[22..24]`: `raw_kb: u16 LE`
+/// - `[24..28]`: `width: u32 LE`
+/// - `[28..32]`: `height: u32 LE`
+/// - `[32..36]`: `frame_seq: u32 LE`
+/// - `[36..]`: compressed frame bytes (e.g. JPEG)
+#[allow(clippy::too_many_arguments)]
+pub fn encode_compressed_video_frame(
+    timestamp_ns: u64,
+    seq: u32,
+    cam_id: u8,
+    codec: u8,
+    raw_kb: u16,
+    width: u32,
+    height: u32,
+    frame_seq: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36 + data.len());
+    write_base_header(&mut out, MSG_COMPRESSED_VIDEO_FRAME, timestamp_ns, seq);
+    out.push(cam_id);
+    out.push(codec);
+    out.extend_from_slice(&raw_kb.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&frame_seq.to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// Encodes `0x09 JointStates` (UTF-8 JSON starting at offset 20).
+pub fn encode_joint_states(
+    timestamp_ns: u64,
+    seq: u32,
+    payload: &JointStatesPayload,
+) -> Vec<u8> {
+    let json = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let mut out = Vec::with_capacity(RSB1_BASE_HEADER_LEN + json.len());
+    write_base_header(&mut out, MSG_JOINT_STATES, timestamp_ns, seq);
+    out.extend_from_slice(&json);
+    out
+}
+
+/// Encodes `0x0A GaussianSplatBatch`.
+///
+/// Layout:
+/// - `[0..20]`: standard RSB1 base header (`msg_type = 0x0A`)
+/// - `[20..24]`: `splat_count: u32 LE`
+/// - `[24]`: `flags: u8` (`bit 0 = reset`)
+/// - `[25..28]`: reserved `[0, 0, 0]`
+/// - `[28..]`: `splat_count * 56` bytes (`14 × f32 LE`)
+pub fn encode_gaussian_splat_batch(
+    timestamp_ns: u64,
+    seq: u32,
+    reset: bool,
+    splats: &[GaussianSplat],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28 + splats.len() * GAUSSIAN_SPLAT_STRIDE_BYTES);
+    write_base_header(&mut out, MSG_GAUSSIAN_SPLAT_BATCH, timestamp_ns, seq);
+    out.extend_from_slice(&(splats.len() as u32).to_le_bytes());
+    out.push(if reset { SPLAT_FLAG_RESET } else { 0 });
+    out.extend_from_slice(&[0u8; 3]);
+    for s in splats {
+        for v in s {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
 /// Decodes any `RSB1` binary frame into [`RsbMessage`].
 pub fn decode_rsb1(bytes: &[u8]) -> Result<RsbMessage, String> {
     if bytes.len() < RSB1_BASE_HEADER_LEN {
@@ -523,6 +647,69 @@ pub fn decode_rsb1(bytes: &[u8]) -> Result<RsbMessage, String> {
                 timestamp_ns,
                 seq,
                 payload,
+            })
+        }
+        MSG_COMPRESSED_VIDEO_FRAME => {
+            if bytes.len() < 36 {
+                return Err("CompressedVideoFrame header truncated".to_string());
+            }
+            let cam_id = bytes[20];
+            let codec = bytes[21];
+            let raw_kb = u16::from_le_bytes([bytes[22], bytes[23]]);
+            let width = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+            let height = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+            let frame_seq = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+            Ok(RsbMessage::CompressedVideoFrame {
+                timestamp_ns,
+                seq,
+                cam_id,
+                codec,
+                raw_kb,
+                width,
+                height,
+                frame_seq,
+                data: bytes[36..].to_vec(),
+            })
+        }
+        MSG_JOINT_STATES => {
+            let payload: JointStatesPayload = serde_json::from_slice(&bytes[20..])
+                .map_err(|e| format!("invalid JointStates JSON: {e}"))?;
+            Ok(RsbMessage::JointStates {
+                timestamp_ns,
+                seq,
+                payload,
+            })
+        }
+        MSG_GAUSSIAN_SPLAT_BATCH => {
+            if bytes.len() < 28 {
+                return Err("GaussianSplatBatch header truncated".to_string());
+            }
+            let count = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+            let reset = (bytes[24] & SPLAT_FLAG_RESET) != 0;
+            let expected = count
+                .checked_mul(GAUSSIAN_SPLAT_STRIDE_BYTES)
+                .ok_or_else(|| "splat count overflow".to_string())?;
+            let payload = &bytes[28..];
+            if payload.len() != expected {
+                return Err(format!(
+                    "GaussianSplatBatch length mismatch: expected {expected} bytes for {count} splats, got {}",
+                    payload.len()
+                ));
+            }
+            let mut splats = Vec::with_capacity(count);
+            for chunk in payload.chunks_exact(GAUSSIAN_SPLAT_STRIDE_BYTES) {
+                let mut s = [0.0f32; 14];
+                for (k, val) in s.iter_mut().enumerate() {
+                    let o = k * 4;
+                    *val = f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+                }
+                splats.push(s);
+            }
+            Ok(RsbMessage::GaussianSplatBatch {
+                timestamp_ns,
+                seq,
+                reset,
+                splats,
             })
         }
         other => Err(format!("unknown RSB1 msg_type: 0x{other:02X}")),
@@ -729,5 +916,88 @@ mod tests {
         assert_eq!(ts, 1234);
         assert_eq!(seq, 14);
         assert_eq!(decoded_vla, vla);
+
+        // 0x08 CompressedVideoFrame
+        let jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0xAA, 0xBB, 0xFF, 0xD9];
+        let raw_vid = encode_compressed_video_frame(2000, 15, 2, VIDEO_CODEC_JPEG, 126, 240, 180, 42, &jpg);
+        assert_eq!(raw_vid[4], 0x08);
+        assert_eq!(raw_vid.len(), 36 + jpg.len());
+        match decode_rsb1(&raw_vid).expect("decode compressed video") {
+            RsbMessage::CompressedVideoFrame {
+                timestamp_ns,
+                seq,
+                cam_id,
+                codec,
+                raw_kb,
+                width,
+                height,
+                frame_seq,
+                data,
+            } => {
+                assert_eq!(timestamp_ns, 2000);
+                assert_eq!(seq, 15);
+                assert_eq!(cam_id, 2);
+                assert_eq!(codec, 0);
+                assert_eq!(raw_kb, 126);
+                assert_eq!(width, 240);
+                assert_eq!(height, 180);
+                assert_eq!(frame_seq, 42);
+                assert_eq!(data, jpg);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 0x09 JointStates
+        let js = JointStatesPayload {
+            robot_id: "so101_arm".to_string(),
+            names: vec!["shoulder_pan".into(), "shoulder_lift".into(), "gripper".into()],
+            positions: vec![0.25, -0.5, 0.8],
+            velocities: vec![0.05, 0.02, 0.0],
+            efforts: vec![1.1, 2.3, 0.4],
+            ee_target: [0.35, 0.12, 0.48],
+            nav_goal: Some(NavGoal {
+                x: 4.5,
+                y: -2.0,
+                yaw: 0.78,
+            }),
+        };
+        let raw_js = encode_joint_states(3000, 16, &js);
+        assert_eq!(raw_js[4], 0x09);
+        match decode_rsb1(&raw_js).expect("decode joint states") {
+            RsbMessage::JointStates {
+                timestamp_ns,
+                seq,
+                payload,
+            } => {
+                assert_eq!(timestamp_ns, 3000);
+                assert_eq!(seq, 16);
+                assert_eq!(payload, js);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 0x0A GaussianSplatBatch
+        let splats = vec![
+            [1.0, 2.0, 3.0, 0.2, 0.3, 0.4, 0.0, 0.0, 0.0, 1.0, 0.8, 0.5, 0.2, 0.9],
+            [-1.5, 0.5, 1.2, 0.5, 0.5, 0.1, 0.0, 0.0, 0.707, 0.707, 0.2, 0.9, 0.4, 0.75],
+        ];
+        let raw_sp = encode_gaussian_splat_batch(4000, 17, true, &splats);
+        assert_eq!(raw_sp[4], 0x0A);
+        assert_eq!(raw_sp[24], 0x01);
+        assert_eq!(raw_sp.len(), 28 + 2 * 56);
+        match decode_rsb1(&raw_sp).expect("decode splats") {
+            RsbMessage::GaussianSplatBatch {
+                timestamp_ns,
+                seq,
+                reset,
+                splats: decoded,
+            } => {
+                assert_eq!(timestamp_ns, 4000);
+                assert_eq!(seq, 17);
+                assert!(reset);
+                assert_eq!(decoded, splats);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

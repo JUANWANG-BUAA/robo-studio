@@ -1,12 +1,14 @@
 import { watch, type WatchStopHandle } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import type { SceneLayerContext, SceneLayerPlugin } from '@/sdk/types'
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
+import type { NavGoal, SceneLayerContext, SceneLayerPlugin } from '@/sdk/types'
 import { studioStream } from '@/sdk/binaryClient'
 import { pluginRegistry } from '@/sdk/registry'
 import { EdlPass } from './edlShader'
 import {
   createBuiltinSceneLayers,
+  rosToThreePos,
   threeToRosPos,
   type BuiltinSceneLayerSet,
   type MeasurementResult
@@ -14,6 +16,7 @@ import {
 
 export type CameraPreset = 'free' | 'top' | 'follow' | 'side' | 'reset'
 export type PointColorMode = 'height' | 'intensity' | 'time'
+export type GizmoMode = 'off' | 'extrinsics' | 'ee_target'
 
 export interface ViewportStats {
   fps: number
@@ -29,9 +32,13 @@ export interface StudioSceneEngineOptions {
   edlEnabled?: boolean
   edlStrength?: number
   onStats?: (stats: ViewportStats) => void
+  onNavGoalCommitted?: (goal: NavGoal) => void
+  onNavGoalUpdated?: (goal: NavGoal | null) => void
 }
 
 const CANVAS_BG_HEX = '#11171e'
+const SENSOR_MOUNT_NOMINAL_Z_M = 0.92
+const EE_TARGET_DISPATCH_MS = 65
 
 /**
  * Creates a calm 80m x 80m metric ground grid (1m minor, 5m major) with soft radial edge fade.
@@ -155,6 +162,9 @@ export class StudioSceneEngine {
   private readonly scene: THREE.Scene
   private readonly camera: THREE.PerspectiveCamera
   private readonly controls: OrbitControls
+  private readonly transformControls: TransformControls
+  private readonly transformControlsHelper: ReturnType<TransformControls['getHelper']>
+  private readonly gizmoAnchor: THREE.Object3D
   private readonly edlPass: EdlPass
   private readonly layers: BuiltinSceneLayerSet
   private readonly mountedLayers = new Map<string, SceneLayerPlugin>()
@@ -170,6 +180,22 @@ export class StudioSceneEngine {
   private edlEnabled: boolean
   private cameraPreset: CameraPreset = 'free'
   private readonly onStats?: (stats: ViewportStats) => void
+  private readonly onNavGoalCommitted?: (goal: NavGoal) => void
+  private readonly onNavGoalUpdated?: (goal: NavGoal | null) => void
+
+  // Interactive 2D Nav Goal state
+  private navGoalMode = false
+  private navDragActive = false
+  private navDragPointerId: number | null = null
+  private navStartRosX = 0
+  private navStartRosY = 0
+  private navCurrentYaw = 0
+
+  // Interactive 3D Transform Gizmo state
+  private gizmoMode: GizmoMode = 'off'
+  private isGizmoDragging = false
+  private lastEeDispatchMs = 0
+  private pendingEeTarget: [number, number, number] | null = null
 
   private rafId: number | null = null
   private lastFrameMs = 0
@@ -185,16 +211,21 @@ export class StudioSceneEngine {
   private readonly curVehiclePos = new THREE.Vector3()
   private readonly followDelta = new THREE.Vector3()
 
-  // Picking scratch objects
+  // Picking & Gizmo scratch objects
   private readonly raycaster = new THREE.Raycaster()
   private readonly ndc = new THREE.Vector2()
   private readonly groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
   private readonly groundHit = new THREE.Vector3()
+  private readonly scratchMat = new THREE.Matrix4()
+  private readonly scratchInvMat = new THREE.Matrix4()
+  private readonly scratchVec = new THREE.Vector3()
 
   constructor(container: HTMLElement, options: StudioSceneEngineOptions = {}) {
     this.container = container
     this.edlEnabled = options.edlEnabled ?? true
     this.onStats = options.onStats
+    this.onNavGoalCommitted = options.onNavGoalCommitted
+    this.onNavGoalUpdated = options.onNavGoalUpdated
 
     const initW = Math.max(1, container.clientWidth)
     const initH = Math.max(1, container.clientHeight)
@@ -241,6 +272,22 @@ export class StudioSceneEngine {
     this.controls.target.set(0, 1.0, 0)
     this.controls.update()
 
+    // Interactive 3D TransformControls Gizmo (Three.js r184 getHelper() API)
+    this.gizmoAnchor = new THREE.Object3D()
+    this.gizmoAnchor.name = 'studio-gizmo-anchor'
+    this.scene.add(this.gizmoAnchor)
+
+    this.transformControls = new TransformControls(this.camera, this.renderer.domElement)
+    this.transformControls.setMode('translate')
+    this.transformControls.setSize(0.78)
+    this.transformControls.setColors('#c26e5a', '#5b84b1', '#7ea882', '#e6c574')
+    this.transformControls.enabled = false
+    this.transformControlsHelper = this.transformControls.getHelper()
+    this.scene.add(this.transformControlsHelper)
+
+    this.bindTransformControls()
+    this.bindNavGoalPointerEvents()
+
     // Static reference guides
     this.gridHandle = createMetricGroundGrid()
     this.originHandle = createWorldOriginTriad(1.8)
@@ -286,6 +333,180 @@ export class StudioSceneEngine {
     this.loop(this.lastFrameMs)
   }
 
+  private bindTransformControls(): void {
+    this.transformControls.addEventListener('dragging-changed', (evt) => {
+      this.isGizmoDragging = Boolean(evt.value)
+      this.controls.enabled = !this.isGizmoDragging && !this.navDragActive
+      if (!this.isGizmoDragging && this.gizmoMode === 'ee_target' && this.pendingEeTarget) {
+        const finalTarget = this.pendingEeTarget
+        this.pendingEeTarget = null
+        void studioStream.setRobotJoints({ ee_target: finalTarget })
+      }
+    })
+
+    this.transformControls.addEventListener('objectChange', () => {
+      if (!this.isGizmoDragging || this.gizmoMode === 'off') return
+
+      if (this.gizmoMode === 'extrinsics') {
+        this.layers.urdfModel.getBaseWorldMatrix(this.scratchMat)
+        this.scratchInvMat.copy(this.scratchMat).invert()
+        const localThree = this.scratchVec
+          .copy(this.gizmoAnchor.position)
+          .applyMatrix4(this.scratchInvMat)
+        const [rx, ry, rz] = threeToRosPos(localThree.x, localThree.y, localThree.z)
+        const cur = studioStream.extrinsics.value
+        studioStream.extrinsics.value = {
+          ...cur,
+          tx: Number(rx.toFixed(3)),
+          ty: Number(ry.toFixed(3)),
+          tz: Number((rz - SENSOR_MOUNT_NOMINAL_Z_M).toFixed(3))
+        }
+      } else if (this.gizmoMode === 'ee_target') {
+        const rosTarget = this.layers.urdfModel.worldPosToBaseRos(this.gizmoAnchor.position)
+        const rounded: [number, number, number] = [
+          Number(rosTarget[0].toFixed(3)),
+          Number(rosTarget[1].toFixed(3)),
+          Number(rosTarget[2].toFixed(3))
+        ]
+        this.layers.urdfModel.setLocalEeTarget(rounded)
+        this.pendingEeTarget = rounded
+
+        const now = performance.now()
+        if (now - this.lastEeDispatchMs >= EE_TARGET_DISPATCH_MS) {
+          this.lastEeDispatchMs = now
+          this.pendingEeTarget = null
+          void studioStream.setRobotJoints({ ee_target: rounded })
+        }
+      }
+    })
+  }
+
+  private syncGizmoAnchorFromScene(): void {
+    if (this.gizmoMode === 'off' || this.isGizmoDragging) return
+
+    if (this.gizmoMode === 'extrinsics') {
+      const ext = studioStream.extrinsics.value
+      rosToThreePos(ext.tx, ext.ty, SENSOR_MOUNT_NOMINAL_Z_M + ext.tz, this.scratchVec)
+      this.layers.urdfModel.getBaseWorldMatrix(this.scratchMat)
+      this.scratchVec.applyMatrix4(this.scratchMat)
+      this.gizmoAnchor.position.copy(this.scratchVec)
+    } else if (this.gizmoMode === 'ee_target') {
+      this.layers.urdfModel.getEeTargetWorldPosition(this.gizmoAnchor.position)
+    }
+  }
+
+  private intersectGroundRos(clientX: number, clientY: number): [number, number] | null {
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return null
+
+    this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1
+    this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1
+    this.raycaster.setFromCamera(this.ndc, this.camera)
+
+    const hit = this.raycaster.ray.intersectPlane(this.groundPlane, this.groundHit)
+    if (!hit) return null
+    const [rx, ry] = threeToRosPos(hit.x, 0, hit.z)
+    return [rx, ry]
+  }
+
+  private readonly handleNavPointerDown = (evt: PointerEvent): void => {
+    if (!this.navGoalMode || evt.button !== 0 || this.isGizmoDragging) return
+    const pt = this.intersectGroundRos(evt.clientX, evt.clientY)
+    if (!pt) return
+
+    this.navDragActive = true
+    this.navDragPointerId = evt.pointerId
+    this.navStartRosX = pt[0]
+    this.navStartRosY = pt[1]
+    this.navCurrentYaw = 0
+    this.controls.enabled = false
+
+    try {
+      this.renderer.domElement.setPointerCapture(evt.pointerId)
+    } catch {
+      // Ignore pointer capture errors on synthetic events
+    }
+
+    const previewGoal: NavGoal = {
+      x: Number(this.navStartRosX.toFixed(2)),
+      y: Number(this.navStartRosY.toFixed(2)),
+      yaw: 0
+    }
+    this.layers.navGoal.setGoal(previewGoal, true)
+    this.onNavGoalUpdated?.(previewGoal)
+  }
+
+  private readonly handleNavPointerMove = (evt: PointerEvent): void => {
+    if (!this.navDragActive) return
+    const pt = this.intersectGroundRos(evt.clientX, evt.clientY)
+    if (!pt) return
+
+    const dx = pt[0] - this.navStartRosX
+    const dy = pt[1] - this.navStartRosY
+    if (Math.hypot(dx, dy) > 0.08) {
+      this.navCurrentYaw = Math.atan2(dy, dx)
+    }
+
+    const previewGoal: NavGoal = {
+      x: Number(this.navStartRosX.toFixed(2)),
+      y: Number(this.navStartRosY.toFixed(2)),
+      yaw: Number(this.navCurrentYaw.toFixed(3))
+    }
+    this.layers.navGoal.setGoal(previewGoal, true)
+    this.onNavGoalUpdated?.(previewGoal)
+  }
+
+  private readonly handleNavPointerUp = (evt: PointerEvent): void => {
+    if (!this.navDragActive) return
+    if (this.navDragPointerId !== null && evt.pointerId !== this.navDragPointerId) return
+
+    const pt = this.intersectGroundRos(evt.clientX, evt.clientY)
+    if (pt) {
+      const dx = pt[0] - this.navStartRosX
+      const dy = pt[1] - this.navStartRosY
+      if (Math.hypot(dx, dy) > 0.08) {
+        this.navCurrentYaw = Math.atan2(dy, dx)
+      }
+    }
+
+    this.navDragActive = false
+    if (this.navDragPointerId !== null) {
+      try {
+        this.renderer.domElement.releasePointerCapture(this.navDragPointerId)
+      } catch {
+        // Ignore if capture already released
+      }
+      this.navDragPointerId = null
+    }
+    this.controls.enabled = !this.isGizmoDragging
+
+    const committed: NavGoal = {
+      x: Number(this.navStartRosX.toFixed(2)),
+      y: Number(this.navStartRosY.toFixed(2)),
+      yaw: Number(this.navCurrentYaw.toFixed(3))
+    }
+    this.layers.navGoal.setGoal(committed, false)
+    this.onNavGoalUpdated?.(committed)
+    this.onNavGoalCommitted?.(committed)
+    void studioStream.sendNavGoal(committed)
+  }
+
+  private bindNavGoalPointerEvents(): void {
+    const dom = this.renderer.domElement
+    dom.addEventListener('pointerdown', this.handleNavPointerDown)
+    dom.addEventListener('pointermove', this.handleNavPointerMove)
+    dom.addEventListener('pointerup', this.handleNavPointerUp)
+    dom.addEventListener('pointercancel', this.handleNavPointerUp)
+  }
+
+  private unbindNavGoalPointerEvents(): void {
+    const dom = this.renderer.domElement
+    dom.removeEventListener('pointerdown', this.handleNavPointerDown)
+    dom.removeEventListener('pointermove', this.handleNavPointerMove)
+    dom.removeEventListener('pointerup', this.handleNavPointerUp)
+    dom.removeEventListener('pointercancel', this.handleNavPointerUp)
+  }
+
   private mountAllRegisteredLayers(): void {
     const activeById = new Map<string, SceneLayerPlugin>()
     for (const layer of pluginRegistry.sceneLayers.value) {
@@ -328,6 +549,10 @@ export class StudioSceneEngine {
     if (telemetry) layer.onMetrics?.(telemetry.metrics)
     const vla = studioStream.latestVla.value
     if (vla) layer.onVlaOverlay?.(vla)
+    const joints = studioStream.latestJointStates?.value
+    if (joints) layer.onJointStates?.(joints)
+    const splats = studioStream.latestGaussianSplats?.value
+    if (splats) layer.onGaussianSplats?.(splats)
   }
 
   private getActiveLayers(): SceneLayerPlugin[] {
@@ -370,6 +595,19 @@ export class StudioSceneEngine {
         for (const layer of this.getActiveLayers()) {
           layer.onVlaOverlay?.(vla)
         }
+      }),
+      studioStream.on('jointStates', (joints) => {
+        for (const layer of this.getActiveLayers()) {
+          layer.onJointStates?.(joints)
+        }
+        if (joints.nav_goal && !this.navDragActive) {
+          this.onNavGoalUpdated?.(joints.nav_goal)
+        }
+      }),
+      studioStream.on('gaussianSplats', (batch) => {
+        for (const layer of this.getActiveLayers()) {
+          layer.onGaussianSplats?.(batch)
+        }
       })
     )
 
@@ -408,6 +646,10 @@ export class StudioSceneEngine {
     for (const layer of this.getActiveLayers()) {
       this.replayStateToLayer(layer)
     }
+    const existingGoal = this.layers.navGoal.getGoal()
+    if (existingGoal) {
+      this.onNavGoalUpdated?.(existingGoal)
+    }
   }
 
   private handleResize(): void {
@@ -434,6 +676,7 @@ export class StudioSceneEngine {
     const dtSec = dtMs * 0.001
 
     this.updateFollowCamera()
+    this.syncGizmoAnchorFromScene()
     this.controls.update()
 
     for (const layer of this.getActiveLayers()) {
@@ -503,6 +746,30 @@ export class StudioSceneEngine {
     for (const layer of this.getActiveLayers()) {
       layer.setPointSize?.(px)
     }
+  }
+
+  public setNavGoalMode(enabled: boolean): void {
+    this.navGoalMode = enabled
+    if (!enabled && this.navDragActive) {
+      this.navDragActive = false
+      this.navDragPointerId = null
+      this.controls.enabled = !this.isGizmoDragging
+    }
+  }
+
+  public setGizmoMode(mode: GizmoMode): void {
+    this.gizmoMode = mode
+    if (mode === 'off') {
+      this.transformControls.detach()
+      this.transformControls.enabled = false
+      this.isGizmoDragging = false
+      this.controls.enabled = !this.navDragActive
+      return
+    }
+
+    this.syncGizmoAnchorFromScene()
+    this.transformControls.attach(this.gizmoAnchor)
+    this.transformControls.enabled = true
   }
 
   public setCameraPreset(preset: CameraPreset): void {
@@ -621,6 +888,7 @@ export class StudioSceneEngine {
       this.rafId = null
     }
 
+    this.unbindNavGoalPointerEvents()
     this.resizeObserver.disconnect()
 
     for (const unsub of this.unsubscribers) unsub()
@@ -628,6 +896,12 @@ export class StudioSceneEngine {
 
     for (const stop of this.watchStops) stop()
     this.watchStops.length = 0
+
+    this.transformControls.detach()
+    this.scene.remove(this.transformControlsHelper)
+    this.scene.remove(this.gizmoAnchor)
+    this.transformControls.dispose()
+    this.transformControlsHelper.dispose()
 
     for (const layer of this.mountedLayers.values()) {
       layer.dispose()

@@ -103,7 +103,10 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
               type: 'leaf',
               id: 'leaf-teleop-top',
               activeTabId: 'tab-teleop-ctl',
-              tabs: [{ id: 'tab-teleop-ctl', pluginId: 'teleop-bridge', title: '实车遥控' }]
+              tabs: [
+                { id: 'tab-teleop-ctl', pluginId: 'teleop-bridge', title: '实车遥控' },
+                { id: 'tab-teleop-urdf', pluginId: 'urdf-control', title: 'URDF 关节' }
+              ]
             },
             {
               type: 'leaf',
@@ -202,7 +205,10 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
               type: 'leaf',
               id: 'leaf-dev-right-top',
               activeTabId: 'tab-dev-diy',
-              tabs: [{ id: 'tab-dev-diy', pluginId: 'diy-workbench', title: 'DIY / VLA 工坊' }]
+              tabs: [
+                { id: 'tab-dev-diy', pluginId: 'diy-workbench', title: 'DIY / VLA 工坊' },
+                { id: 'tab-dev-multicam', pluginId: 'multi-cam', title: '多视角视频' }
+              ]
             },
             {
               type: 'leaf',
@@ -210,7 +216,8 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
               activeTabId: 'tab-dev-inspector',
               tabs: [
                 { id: 'tab-dev-inspector', pluginId: 'dev-inspector', title: '开发剖析器' },
-                { id: 'tab-dev-proj', pluginId: 'lidar-camera-proj', title: '雷视外参' }
+                { id: 'tab-dev-proj', pluginId: 'lidar-camera-proj', title: '雷视外参' },
+                { id: 'tab-dev-urdf', pluginId: 'urdf-control', title: 'URDF 关节' }
               ]
             }
           ]

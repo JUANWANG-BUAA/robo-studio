@@ -1,14 +1,21 @@
-//! Central `StudioStore` state container & camera-LiDAR `ExtrinsicsConfig`.
+//! Central `StudioStore` state container, Octree LOD pyramid, episode ring buffer,
+//! and camera-LiDAR `ExtrinsicsConfig`.
+
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::octree::OctreeLodMap;
 use crate::slam::PoseGraph;
 use crate::voxel::{VoxelHashMap, DEFAULT_VOXEL_SIZE_M};
 use crate::wire::{
-    encode_camera_rgb24, encode_live_scan_points, encode_pose_graph, encode_telemetry_timeline,
-    encode_tf_batch, encode_vla_vlm_overlay, encode_voxel_chunk_delta, TelemetryTimelinePayload,
-    TfBatchPayload, VlaVlmOverlayPayload,
+    encode_camera_rgb24, encode_compressed_video_frame, encode_gaussian_splat_batch,
+    encode_joint_states, encode_live_scan_points, encode_pose_graph, encode_telemetry_timeline,
+    encode_tf_batch, encode_vla_vlm_overlay, encode_voxel_chunk_delta, GaussianSplat,
+    JointStatesPayload, TelemetryTimelinePayload, TfBatchPayload, VlaVlmOverlayPayload,
 };
+
+const MAX_EPISODE_RING_ENTRIES: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ExtrinsicsConfig {
@@ -57,17 +64,45 @@ pub struct CachedCameraFrame {
     pub rgb24: Vec<u8>,
 }
 
-/// Holds the active session's voxel map, latest sensor frames, pose graph, VLA overlay, telemetry, and extrinsics.
+#[derive(Debug, Clone)]
+pub struct CachedCompressedCamera {
+    pub timestamp_ns: u64,
+    pub cam_id: u8,
+    pub codec: u8,
+    pub raw_kb: u16,
+    pub width: u32,
+    pub height: u32,
+    pub frame_seq: u32,
+    pub data: Vec<u8>,
+}
+
+/// Compact timestamped message stored in the live episode ring buffer for time-range slicing.
+#[derive(Debug, Clone)]
+pub struct RecordedEpisodeMessage {
+    pub timestamp_ns: u64,
+    pub topic: String,
+    pub schema_name: String,
+    pub encoding: String,
+    pub data: Vec<u8>,
+}
+
+/// Holds the active session's voxel map, Octree LOD pyramid, Gaussian Splats, latest sensor frames,
+/// joint states, pose graph, VLA overlay, telemetry, extrinsics, and live episode ring buffer.
 #[derive(Debug)]
 pub struct StudioStore {
     pub voxel_map: VoxelHashMap,
+    pub octree: OctreeLodMap,
     /// Optional lossless point-cloud buffer used for dense open-dataset PCD/PLY/BIN clouds (`voxel_size_mm <= 5`).
     pub exact_points: Option<(u16, Vec<[f32; 4]>)>,
     pub latest_scan: Option<CachedLiveScan>,
     pub latest_tf: Option<(u64, TfBatchPayload)>,
     pub latest_pose_graph: Option<(u64, PoseGraph)>,
     pub latest_camera: Option<CachedCameraFrame>,
+    pub latest_compressed_cameras: BTreeMap<u8, CachedCompressedCamera>,
     pub latest_vla: Option<(u64, VlaVlmOverlayPayload)>,
+    pub latest_joint_states: Option<(u64, JointStatesPayload)>,
+    pub latest_splats: Option<(u64, Vec<GaussianSplat>)>,
+    pub episode_ring: VecDeque<RecordedEpisodeMessage>,
     pub vla_prompt: String,
     pub telemetry: TelemetryTimelinePayload,
     pub extrinsics: ExtrinsicsConfig,
@@ -84,12 +119,17 @@ impl StudioStore {
     pub fn new(voxel_size_m: f32) -> Self {
         Self {
             voxel_map: VoxelHashMap::new(voxel_size_m),
+            octree: OctreeLodMap::new(),
             exact_points: None,
             latest_scan: None,
             latest_tf: None,
             latest_pose_graph: None,
             latest_camera: None,
+            latest_compressed_cameras: BTreeMap::new(),
             latest_vla: None,
+            latest_joint_states: None,
+            latest_splats: None,
+            episode_ring: VecDeque::with_capacity(MAX_EPISODE_RING_ENTRIES),
             vla_prompt: "Navigate courtyard under skybridge and inspect parked shuttle bay"
                 .to_string(),
             telemetry: TelemetryTimelinePayload::default(),
@@ -113,14 +153,26 @@ impl StudioStore {
         }
     }
 
+    pub fn push_episode_message(&mut self, msg: RecordedEpisodeMessage) {
+        if self.episode_ring.len() >= MAX_EPISODE_RING_ENTRIES {
+            self.episode_ring.pop_front();
+        }
+        self.episode_ring.push_back(msg);
+    }
+
     pub fn reset_for_source(&mut self, source_id: &str, mode: &str) {
         self.voxel_map.clear();
+        self.octree.clear();
         self.exact_points = None;
         self.latest_scan = None;
         self.latest_tf = None;
         self.latest_pose_graph = None;
         self.latest_camera = None;
+        self.latest_compressed_cameras.clear();
         self.latest_vla = None;
+        self.latest_joint_states = None;
+        self.latest_splats = None;
+        self.episode_ring.clear();
         self.telemetry.source_id = source_id.to_string();
         self.telemetry.mode = mode.to_string();
         self.telemetry.marks.clear();
@@ -129,7 +181,8 @@ impl StudioStore {
 
     /// Builds the ordered list of `RSB1` binary frames needed to hydrate a newly connected WS client
     /// immediately (chunked full voxel map with `reset_map=true` on the first chunk, plus latest
-    /// TF, LiveScan, PoseGraph, CameraRgb24, VlaVlmOverlay, and TelemetryAndTimeline).
+    /// TF, LiveScan, PoseGraph, CameraRgb24, 4-Cam CompressedVideoFrame, JointStates,
+    /// GaussianSplatBatch, VlaVlmOverlay, and TelemetryAndTimeline).
     pub fn build_initial_snapshot_frames(&mut self, chunk_size: usize) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         let now_ns = self.telemetry.cursor_ns;
@@ -184,9 +237,37 @@ impl StudioStore {
                 &cam.rgb24,
             ));
         }
+        let comp_cams: Vec<CachedCompressedCamera> =
+            self.latest_compressed_cameras.values().cloned().collect();
+        for c in comp_cams {
+            let seq = self.next_seq();
+            frames.push(encode_compressed_video_frame(
+                c.timestamp_ns,
+                seq,
+                c.cam_id,
+                c.codec,
+                c.raw_kb,
+                c.width,
+                c.height,
+                c.frame_seq,
+                &c.data,
+            ));
+        }
         if let Some((ts, vla)) = self.latest_vla.clone() {
             let seq = self.next_seq();
             frames.push(encode_vla_vlm_overlay(ts, seq, &vla));
+        }
+        if let Some((ts, js)) = self.latest_joint_states.clone() {
+            let seq = self.next_seq();
+            frames.push(encode_joint_states(ts, seq, &js));
+        }
+        if let Some((ts, splats)) = self.latest_splats.clone() {
+            if !splats.is_empty() {
+                for (idx, chunk) in splats.chunks(2048).enumerate() {
+                    let seq = self.next_seq();
+                    frames.push(encode_gaussian_splat_batch(ts, seq, idx == 0, chunk));
+                }
+            }
         }
         let tel = self.telemetry.clone();
         let seq = self.next_seq();

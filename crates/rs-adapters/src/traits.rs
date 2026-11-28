@@ -2,8 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use rs_core::mcap_reader::McapRecording;
 use rs_core::slam::PoseGraph;
-use rs_core::wire::{TelemetryTimelinePayload, TfBatchPayload, VlaVlmOverlayPayload};
+use rs_core::wire::{
+    GaussianSplat, JointStatesPayload, NavGoal, TelemetryTimelinePayload, TfBatchPayload,
+    VlaVlmOverlayPayload,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataSourceManifest {
@@ -55,6 +59,25 @@ pub enum AdapterEvent {
         timestamp_ns: u64,
         payload: VlaVlmOverlayPayload,
     },
+    CompressedVideoFrame {
+        timestamp_ns: u64,
+        cam_id: u8,
+        codec: u8,
+        raw_kb: u16,
+        width: u32,
+        height: u32,
+        frame_seq: u32,
+        data: Vec<u8>,
+    },
+    JointStates {
+        timestamp_ns: u64,
+        payload: JointStatesPayload,
+    },
+    GaussianSplatBatch {
+        timestamp_ns: u64,
+        reset: bool,
+        splats: Vec<GaussianSplat>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -87,6 +110,22 @@ pub trait DataSourceAdapter: Send {
     }
     /// Optional structured metadata about the most recently parsed dataset/source.
     fn last_parse_info(&self) -> Option<serde_json::Value> {
+        None
+    }
+    /// Sets live target joint positions (e.g. `POST /api/robot/joints`) and optionally emits an immediate event.
+    fn set_joint_targets(
+        &mut self,
+        _positions: Vec<f32>,
+        _names: Option<Vec<String>>,
+    ) -> Option<AdapterEvent> {
+        None
+    }
+    /// Sets a live 2D navigation goal (e.g. `POST /api/nav/goal`) and returns immediate sync events.
+    fn set_nav_goal(&mut self, _goal: NavGoal) -> Vec<AdapterEvent> {
+        Vec::new()
+    }
+    /// Returns the underlying `McapRecording` if this adapter is backed by an MCAP file (for slicing).
+    fn current_mcap_recording(&self) -> Option<&McapRecording> {
         None
     }
 }
@@ -227,6 +266,9 @@ pub fn build_source_catalog(
             status: status_for("mcap_replay"),
             default_url: None,
         },
-        ZenohRos2PluginStub::manifest(),
+        crate::zenoh_bridge::ZenohRos2Adapter::manifest(
+            active_source_id,
+            "http://127.0.0.1:8000",
+        ),
     ]
 }

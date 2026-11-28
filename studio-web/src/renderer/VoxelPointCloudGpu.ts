@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { threeToRosPos } from './coords'
 
-export const MAX_MAP_POINTS = 500_000
+export const MAX_MAP_POINTS = 2_000_000
 
 const POINT_VERTEX_SHADER = /* glsl */ `
 attribute vec2 aMeta; // x = intensity [0..1+], y = rosZ (meters)

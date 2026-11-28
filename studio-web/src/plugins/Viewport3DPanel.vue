@@ -4,7 +4,7 @@
     <div
       ref="canvasMountRef"
       class="vp-canvas-mount"
-      :class="{ 'is-measuring': measureActive }"
+      :class="{ 'is-measuring': measureActive || navGoalActive }"
       @pointerdown="onPointerDown"
       @pointerup="onPointerUp"
     />
@@ -137,26 +137,90 @@
           清除
         </button>
       </div>
+
+      <!-- 2D Nav Goal & 3D Transform Gizmo -->
+      <div class="vp-pill-group">
+        <button
+          type="button"
+          class="vp-btn"
+          :class="{ 'is-ok': navGoalActive }"
+          title="左键按下拖拽地面设定 2D 导航目标与航向"
+          @click="toggleNavGoalMode"
+        >
+          导航目标{{ navGoalActive ? '中' : '' }}
+        </button>
+        <span v-if="activeNavGoal" class="vp-goal-inline">
+          Goal ({{ activeNavGoal.x.toFixed(2) }}, {{ activeNavGoal.y.toFixed(2) }},
+          {{ formatDeg(activeNavGoal.yaw) }}°)
+        </span>
+        <button
+          type="button"
+          class="vp-btn"
+          :class="{
+            'is-accent': gizmoMode === 'extrinsics',
+            'is-warn': gizmoMode === 'ee_target'
+          }"
+          title="循环切换 3D 变换控制器：关闭 / 传感器外参 / 机械臂末端目标"
+          @click="cycleGizmoMode"
+        >
+          {{ gizmoLabel }}
+        </button>
+      </div>
+
+      <!-- Octree Multi-Level LOD Selector -->
+      <div class="vp-pill-group" role="group" aria-label="八叉树点云细节层级">
+        <button
+          v-for="item in lodLevels"
+          :key="item.level"
+          type="button"
+          class="vp-btn"
+          :class="{ 'is-active': octreeLod === item.level }"
+          @click="selectOctreeLod(item.level)"
+        >
+          {{ item.label }}
+        </button>
+      </div>
     </div>
 
-    <!-- 3D Measurement Result HUD Chip -->
-    <div v-if="measureActive || measurement.pointA !== null" class="vp-measure-chip">
-      <template v-if="measurement.distanceM !== null">
-        <span class="vp-measure-title">D = {{ measurement.distanceM.toFixed(2) }} m</span>
-        <span class="vp-measure-delta">
-          (ΔX {{ formatSigned(measurement.dx) }}, ΔY {{ formatSigned(measurement.dy) }}, ΔZ
-          {{ formatSigned(measurement.dz) }})
-        </span>
-      </template>
-      <template v-else-if="measurement.pointA !== null">
+    <!-- Floating Interaction Hint / Measurement Result HUD Chips -->
+    <div
+      v-if="measureActive || measurement.pointA !== null || navGoalActive || gizmoMode !== 'off'"
+      class="vp-overlay-stack"
+    >
+      <div v-if="navGoalActive" class="vp-measure-chip vp-measure-chip--ok">
         <span class="vp-measure-hint">
-          已标定 A ({{ measurement.pointA[0].toFixed(2) }}, {{ measurement.pointA[1].toFixed(2) }},
-          {{ measurement.pointA[2].toFixed(2) }}) · 请点击目标点 B
+          导航目标模式：在地面左键按下确定位置，拖拽设定航向角松开下发
         </span>
-      </template>
-      <template v-else>
-        <span class="vp-measure-hint">3D 测距模式：在点云或地面依次点击两点 A / B</span>
-      </template>
+      </div>
+
+      <div v-if="gizmoMode !== 'off'" class="vp-measure-chip vp-measure-chip--accent">
+        <span class="vp-measure-hint">
+          {{
+            gizmoMode === 'extrinsics'
+              ? '3D Gizmo（传感器外参）：拖拽坐标轴实时微调 LiDAR-Camera 平移外参'
+              : '3D Gizmo（末端目标）：拖拽靶标轴实时驱控 6-DoF 机械臂逆运动学目标'
+          }}
+        </span>
+      </div>
+
+      <div v-if="measureActive || measurement.pointA !== null" class="vp-measure-chip">
+        <template v-if="measurement.distanceM !== null">
+          <span class="vp-measure-title">D = {{ measurement.distanceM.toFixed(2) }} m</span>
+          <span class="vp-measure-delta">
+            (ΔX {{ formatSigned(measurement.dx) }}, ΔY {{ formatSigned(measurement.dy) }}, ΔZ
+            {{ formatSigned(measurement.dz) }})
+          </span>
+        </template>
+        <template v-else-if="measurement.pointA !== null">
+          <span class="vp-measure-hint">
+            已标定 A ({{ measurement.pointA[0].toFixed(2) }}, {{ measurement.pointA[1].toFixed(2) }},
+            {{ measurement.pointA[2].toFixed(2) }}) · 请点击目标点 B
+          </span>
+        </template>
+        <template v-else>
+          <span class="vp-measure-hint">3D 测距模式：在点云或地面依次点击两点 A / B</span>
+        </template>
+      </div>
     </div>
 
     <!-- Bottom-Left Live GPU HUD Strip & Quick Layer Pills -->
@@ -171,6 +235,15 @@
         <span class="vp-hud-badge" :class="edlEnabled ? 'vp-hud-badge--blue' : ''">
           EDL {{ edlEnabled ? 'ON' : 'OFF' }}
         </span>
+        <span class="vp-hud-sep">·</span>
+        <span class="vp-hud-badge">LOD L{{ octreeLod }}</span>
+        <template v-if="activeNavGoal">
+          <span class="vp-hud-sep">·</span>
+          <span class="vp-hud-badge vp-hud-badge--ok">
+            Goal ({{ activeNavGoal.x.toFixed(1) }}, {{ activeNavGoal.y.toFixed(1) }},
+            {{ formatDeg(activeNavGoal.yaw) }}°)
+          </span>
+        </template>
         <template v-if="zSliceEnabled">
           <span class="vp-hud-sep">·</span>
           <span class="vp-hud-badge vp-hud-badge--warn">
@@ -197,12 +270,14 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import type { NavGoal } from '@/sdk/types'
 import { studioStream } from '@/sdk/binaryClient'
 import { pluginRegistry } from '@/sdk/registry'
 import {
   StudioSceneEngine,
   type CameraPreset,
+  type GizmoMode,
   type PointColorMode,
   type ViewportStats
 } from '@/renderer/StudioSceneEngine'
@@ -231,6 +306,11 @@ const measurement = ref<MeasurementResult>({
   dz: 0
 })
 
+const navGoalActive = ref(false)
+const activeNavGoal = ref<NavGoal | null>(null)
+const gizmoMode = ref<GizmoMode>('off')
+const octreeLod = ref<0 | 1 | 2>(1)
+
 const stats = reactive<ViewportStats>({
   fps: 60,
   drawCalls: 0,
@@ -255,14 +335,28 @@ const colorModes: ReadonlyArray<{ id: PointColorMode; label: string }> = [
   { id: 'time', label: '等高带' }
 ]
 
+const lodLevels: ReadonlyArray<{ level: 0 | 1 | 2; label: string }> = [
+  { level: 0, label: 'L0 粗' },
+  { level: 1, label: 'L1 中' },
+  { level: 2, label: 'L2 精' }
+]
+
 const quickLayers: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'layer-voxel-map', label: '地图' },
   { id: 'layer-pose-graph', label: '位姿图' },
   { id: 'layer-covariance', label: '协方差' },
   { id: 'layer-truth-heatmap', label: '真值误差' },
   { id: 'layer-vehicle-tf', label: '车体TF' },
-  { id: 'layer-vla-overlay', label: 'VLA' }
+  { id: 'layer-vla-overlay', label: 'VLA' },
+  { id: 'layer-urdf-model', label: 'URDF' },
+  { id: 'layer-gaussian-splats', label: '3DGS' }
 ]
+
+const gizmoLabel = computed(() => {
+  if (gizmoMode.value === 'extrinsics') return 'Gizmo: 外参'
+  if (gizmoMode.value === 'ee_target') return 'Gizmo: 末端'
+  return 'Gizmo: 关'
+})
 
 let downX = 0
 let downY = 0
@@ -313,6 +407,10 @@ function syncZSlice(changed: 'min' | 'max'): void {
 
 function toggleMeasureMode(): void {
   measureActive.value = !measureActive.value
+  if (measureActive.value && navGoalActive.value) {
+    navGoalActive.value = false
+    engine?.setNavGoalMode(false)
+  }
 }
 
 function clearMeasurement(): void {
@@ -327,6 +425,30 @@ function clearMeasurement(): void {
   }
 }
 
+function toggleNavGoalMode(): void {
+  navGoalActive.value = !navGoalActive.value
+  if (navGoalActive.value && measureActive.value) {
+    measureActive.value = false
+  }
+  engine?.setNavGoalMode(navGoalActive.value)
+}
+
+function cycleGizmoMode(): void {
+  const next: GizmoMode =
+    gizmoMode.value === 'off'
+      ? 'extrinsics'
+      : gizmoMode.value === 'extrinsics'
+        ? 'ee_target'
+        : 'off'
+  gizmoMode.value = next
+  engine?.setGizmoMode(next)
+}
+
+function selectOctreeLod(level: 0 | 1 | 2): void {
+  octreeLod.value = level
+  void studioStream.setOctreeLod(level)
+}
+
 function onPointerDown(evt: PointerEvent): void {
   downX = evt.clientX
   downY = evt.clientY
@@ -334,7 +456,7 @@ function onPointerDown(evt: PointerEvent): void {
 }
 
 function onPointerUp(evt: PointerEvent): void {
-  if (!measureActive.value || downButton !== 0 || !engine) return
+  if (!measureActive.value || navGoalActive.value || downButton !== 0 || !engine) return
   const moved = Math.hypot(evt.clientX - downX, evt.clientY - downY)
   if (moved > 5) return // Ignore orbit drags
 
@@ -362,6 +484,10 @@ function formatSigned(v: number): string {
   return `${sign}${v.toFixed(2)}`
 }
 
+function formatDeg(rad: number): string {
+  return Math.round((rad * 180) / Math.PI).toString()
+}
+
 const snapshotFn = (): string | null => engine?.capturePngDataUrl() ?? null
 
 onMounted(() => {
@@ -377,6 +503,12 @@ onMounted(() => {
       stats.edlEnabled = next.edlEnabled
       stats.edlStrength = next.edlStrength
       stats.cameraPreset = next.cameraPreset
+    },
+    onNavGoalUpdated: (goal) => {
+      activeNavGoal.value = goal ? { ...goal } : null
+    },
+    onNavGoalCommitted: (goal) => {
+      activeNavGoal.value = { ...goal }
     }
   })
   engine.setColorMode(colorMode.value)
@@ -501,6 +633,15 @@ onBeforeUnmount(() => {
   }
 }
 
+.vp-goal-inline {
+  padding: 0 5px;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: #9fc2a2;
+  white-space: nowrap;
+}
+
 .vp-slider-field {
   display: inline-flex;
   align-items: center;
@@ -541,11 +682,19 @@ onBeforeUnmount(() => {
   text-align: right;
 }
 
-.vp-measure-chip {
+.vp-overlay-stack {
   position: absolute;
   bottom: 50px;
   right: 8px;
   z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  pointer-events: none;
+}
+
+.vp-measure-chip {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -558,6 +707,14 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   pointer-events: none;
+
+  &.vp-measure-chip--ok {
+    border-color: #7ea882;
+  }
+
+  &.vp-measure-chip--accent {
+    border-color: #598b8d;
+  }
 }
 
 .vp-measure-title {

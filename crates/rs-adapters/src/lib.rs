@@ -13,3 +13,4 @@ pub mod open_dataset;
 pub mod simplecar_http;
 pub mod slam_demo;
 pub mod traits;
+pub mod zenoh_bridge;

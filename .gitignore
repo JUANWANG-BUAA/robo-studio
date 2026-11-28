@@ -2,5 +2,7 @@
 /studio-web/node_modules
 /studio-web/dist
 /datasets
+/exports
+/src-tauri/target
 .DS_Store
 *.log

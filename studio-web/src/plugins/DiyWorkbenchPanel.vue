@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as THREE from 'three'
 import { studioStream } from '../sdk/binaryClient'
 import { pluginRegistry } from '../sdk/registry'
 import { rosToThreePos } from '../renderer/coords'
 import type {
   LiveScanFrame,
+  PersistedDiyPlugin,
   PoseGraphPayload,
   SceneLayerContext,
   SceneLayerPlugin,
@@ -120,6 +121,58 @@ const activeScripts = ref<Record<TemplateId, boolean>>({
 })
 const diyStatus = ref('')
 
+// Persistent DIY Plugin Store (~/.robostudio/plugins/)
+const savedPlugins = ref<PersistedDiyPlugin[]>([])
+const loadingSavedPlugins = ref(false)
+const savingPlugin = ref(false)
+const pluginNameInput = ref(TEMPLATES[0].name)
+const editingPluginId = ref<string | null>(null)
+const runningPersistedIds = ref<Record<string, boolean>>({})
+const pluginImportInputRef = ref<HTMLInputElement | null>(null)
+const persistedCleanups = new Map<string, () => void>()
+
+function templateIdToKind(id: TemplateId): PersistedDiyPlugin['kind'] {
+  if (id === 'fence') return 'layer_3d'
+  if (id === 'pointcloud-audit') return 'auditor'
+  return 'watchdog'
+}
+
+function kindToTemplateId(kind: PersistedDiyPlugin['kind']): TemplateId {
+  if (kind === 'layer_3d') return 'fence'
+  if (kind === 'auditor') return 'pointcloud-audit'
+  return 'slam-watchdog'
+}
+
+function kindBadgeLabel(kind: PersistedDiyPlugin['kind']): string {
+  if (kind === 'layer_3d') return '3D LAYER'
+  if (kind === 'auditor') return 'AUDITOR'
+  return 'WATCHDOG'
+}
+
+function slugifyPluginId(name: string, kind: PersistedDiyPlugin['kind']): string {
+  const cleaned = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  let hash = 0
+  for (let i = 0; i < name.length; i += 1) {
+    hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0
+  }
+  const suffix = Math.abs(hash).toString(36).slice(0, 6) || '1'
+  const base = cleaned.length >= 2 ? cleaned : `custom-${suffix}`
+  return `${kind}-${base}`.slice(0, 48)
+}
+
+function selectTemplate(id: TemplateId): void {
+  selectedTemplateId.value = id
+  editingPluginId.value = null
+  const tpl = TEMPLATES.find((t) => t.id === id)
+  if (tpl) {
+    pluginNameInput.value = tpl.name
+  }
+}
+
 // VLA / VLM Tab state
 const promptInput = ref('绕过广场柱廊并靠近绿色穿梭车')
 const promptDispatching = ref(false)
@@ -165,7 +218,7 @@ function setDiyStatus(msg: string): void {
   }, 2600)
 }
 
-function createSafetyFenceLayer(cfg: FenceConfig): SceneLayerPlugin {
+function createSafetyFenceLayer(cfg: FenceConfig, layerId = 'diy-safety-fence'): SceneLayerPlugin {
   const minX = Number.isFinite(cfg.minX) ? cfg.minX : -6
   const maxX = Number.isFinite(cfg.maxX) ? cfg.maxX : 14
   const minY = Number.isFinite(cfg.minY) ? cfg.minY : -5
@@ -180,7 +233,7 @@ function createSafetyFenceLayer(cfg: FenceConfig): SceneLayerPlugin {
   const y1 = Math.max(minY, maxY)
 
   const group = new THREE.Group()
-  group.name = 'diy-safety-fence'
+  group.name = layerId
 
   // Build ROS corners mapped to Three.js coordinates
   const c00b = rosToThreePos(x0, y0, 0.02)
@@ -256,9 +309,9 @@ function createSafetyFenceLayer(cfg: FenceConfig): SceneLayerPlugin {
   let visible = true
 
   return {
-    id: 'diy-safety-fence',
+    id: layerId,
     name: label,
-    entityPath: '/diy/safety_fence',
+    entityPath: layerId === 'diy-safety-fence' ? '/diy/safety_fence' : `/diy/${layerId}`,
     description: `DIY 热加载围栏 X:[${x0.toFixed(1)},${x1.toFixed(1)}] Y:[${y0.toFixed(1)},${y1.toFixed(1)}] H:${height.toFixed(1)}m`,
     defaultVisible: true,
     mount(ctx: SceneLayerContext) {
@@ -501,6 +554,279 @@ function stopTemplate(id: TemplateId): void {
   }
 }
 
+function stopPersistedPlugin(id: string): void {
+  const stop = persistedCleanups.get(id)
+  if (stop) {
+    stop()
+    persistedCleanups.delete(id)
+  }
+  if (runningPersistedIds.value[id]) {
+    const next = { ...runningPersistedIds.value }
+    delete next[id]
+    runningPersistedIds.value = next
+  }
+}
+
+function startPersistedPlugin(plugin: PersistedDiyPlugin): boolean {
+  stopPersistedPlugin(plugin.id)
+
+  if (plugin.kind === 'layer_3d') {
+    try {
+      const parsed = new Function(`"use strict"; return (${plugin.code.trim()});`)() as FenceConfig
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('3D 图层配置必须为 JSON 对象')
+      }
+      const layerId = `diy-persisted-${plugin.id}`
+      const layer = createSafetyFenceLayer({ ...parsed, label: parsed.label || plugin.name }, layerId)
+      pluginRegistry.defineSceneLayerPlugin(layer)
+      pluginRegistry.setLayerVisible(layer.id, true)
+      persistedCleanups.set(plugin.id, () => {
+        pluginRegistry.removeSceneLayerPlugin(layerId)
+      })
+      runningPersistedIds.value = { ...runningPersistedIds.value, [plugin.id]: true }
+      studioStream.pushDiyAlert('info', `Plugin:${plugin.name}`, `已挂载持久化 3D 图层 (${layer.description})`)
+      return true
+    } catch (err) {
+      studioStream.pushDiyAlert(
+        'error',
+        `Plugin:${plugin.name}`,
+        `启动失败: ${err instanceof Error ? err.message : String(err)}`
+      )
+      return false
+    }
+  }
+
+  if (plugin.kind === 'auditor') {
+    try {
+      const evaluator = compileUserEvaluator<Record<string, number>>(plugin.code)
+      let lastMs = 0
+      const unsub = studioStream.on('liveScan', (scan) => {
+        const now = performance.now()
+        if (now - lastMs < 650) return
+        lastMs = now
+        evaluateScanFrame(scan, evaluator)
+      })
+      persistedCleanups.set(plugin.id, unsub)
+      runningPersistedIds.value = { ...runningPersistedIds.value, [plugin.id]: true }
+      studioStream.pushDiyAlert('info', `Plugin:${plugin.name}`, '持久化点云审计器已自动启动')
+      if (studioStream.latestScan.value) {
+        evaluateScanFrame(studioStream.latestScan.value, evaluator)
+      }
+      return true
+    } catch (err) {
+      studioStream.pushDiyAlert(
+        'error',
+        `Plugin:${plugin.name}`,
+        `审计编译失败: ${err instanceof Error ? err.message : String(err)}`
+      )
+      return false
+    }
+  }
+
+  // watchdog
+  try {
+    const evaluator = compileUserEvaluator<Record<string, number>>(plugin.code)
+    let lastMs = 0
+    const trigger = () => {
+      const now = performance.now()
+      if (now - lastMs < 800) return
+      lastMs = now
+      evaluateWatchdog(evaluator, studioStream.latestTelemetry.value, studioStream.latestPoseGraph.value)
+    }
+    const u1 = studioStream.on('telemetry', trigger)
+    const u2 = studioStream.on('poseGraph', trigger)
+    persistedCleanups.set(plugin.id, () => {
+      u1()
+      u2()
+    })
+    runningPersistedIds.value = { ...runningPersistedIds.value, [plugin.id]: true }
+    studioStream.pushDiyAlert('info', `Plugin:${plugin.name}`, '持久化 SLAM 哨兵已自动启动')
+    evaluateWatchdog(evaluator, studioStream.latestTelemetry.value, studioStream.latestPoseGraph.value)
+    return true
+  } catch (err) {
+    studioStream.pushDiyAlert(
+      'error',
+      `Plugin:${plugin.name}`,
+      `哨兵编译失败: ${err instanceof Error ? err.message : String(err)}`
+    )
+    return false
+  }
+}
+
+async function refreshPersistedPlugins(autoRunEnabled = false): Promise<void> {
+  loadingSavedPlugins.value = true
+  try {
+    const list = await studioStream.fetchDiyPlugins()
+    savedPlugins.value = list
+    if (autoRunEnabled) {
+      let autoCount = 0
+      for (const plugin of list) {
+        if (plugin.enabled) {
+          if (startPersistedPlugin(plugin)) {
+            autoCount += 1
+          }
+        }
+      }
+      if (autoCount > 0) {
+        setDiyStatus(`已自动恢复 ${autoCount} 个持久化插件`)
+      }
+    }
+  } finally {
+    loadingSavedPlugins.value = false
+  }
+}
+
+function loadPluginIntoEditor(plugin: PersistedDiyPlugin): void {
+  const tplId = kindToTemplateId(plugin.kind)
+  selectedTemplateId.value = tplId
+  editorBuffers.value[tplId] = plugin.code
+  pluginNameInput.value = plugin.name
+  editingPluginId.value = plugin.id
+  setDiyStatus(`已载入插件「${plugin.name}」`)
+}
+
+async function saveCurrentAsPersistedPlugin(): Promise<void> {
+  if (savingPlugin.value) return
+  savingPlugin.value = true
+  try {
+    const kind = templateIdToKind(selectedTemplateId.value)
+    const name = pluginNameInput.value.trim() || currentTemplate.value.name
+    const id = editingPluginId.value || slugifyPluginId(name, kind)
+    const plugin: PersistedDiyPlugin = {
+      id,
+      name,
+      kind,
+      code: editorBuffers.value[selectedTemplateId.value],
+      enabled: true,
+      updated_at_ms: Date.now()
+    }
+    const ok = await studioStream.saveDiyPlugin(plugin)
+    if (!ok) {
+      setDiyStatus('持久化保存失败（请检查后端 /api/plugins/diy）')
+      studioStream.pushDiyAlert('error', 'PluginStore', `保存失败: ${plugin.name}`)
+      return
+    }
+    editingPluginId.value = plugin.id
+    startPersistedPlugin(plugin)
+    await refreshPersistedPlugins(false)
+    setDiyStatus(`已持久化保存「${plugin.name}」至 ~/.robostudio/plugins/`)
+  } finally {
+    savingPlugin.value = false
+  }
+}
+
+async function togglePersistedPlugin(plugin: PersistedDiyPlugin): Promise<void> {
+  const next: PersistedDiyPlugin = {
+    ...plugin,
+    enabled: !plugin.enabled,
+    updated_at_ms: Date.now()
+  }
+  const ok = await studioStream.saveDiyPlugin(next)
+  if (!ok) {
+    setDiyStatus(`切换状态失败：${plugin.name}`)
+    return
+  }
+  if (next.enabled) {
+    startPersistedPlugin(next)
+    setDiyStatus(`已启用「${next.name}」`)
+  } else {
+    stopPersistedPlugin(next.id)
+    setDiyStatus(`已停用「${next.name}」`)
+  }
+  await refreshPersistedPlugins(false)
+}
+
+async function deletePersistedPlugin(plugin: PersistedDiyPlugin): Promise<void> {
+  stopPersistedPlugin(plugin.id)
+  const ok = await studioStream.deleteDiyPlugin(plugin.id)
+  if (!ok) {
+    setDiyStatus(`删除失败：${plugin.name}`)
+    return
+  }
+  if (editingPluginId.value === plugin.id) {
+    editingPluginId.value = null
+  }
+  await refreshPersistedPlugins(false)
+  studioStream.pushDiyAlert('info', 'PluginStore', `已删除持久化插件: ${plugin.name}`)
+  setDiyStatus(`已删除「${plugin.name}」`)
+}
+
+function exportRoboPluginJson(): void {
+  const kind = templateIdToKind(selectedTemplateId.value)
+  const name = pluginNameInput.value.trim() || currentTemplate.value.name
+  const id = editingPluginId.value || slugifyPluginId(name, kind)
+  const payload: PersistedDiyPlugin = {
+    id,
+    name,
+    kind,
+    code: editorBuffers.value[selectedTemplateId.value],
+    enabled: true,
+    updated_at_ms: Date.now()
+  }
+  const json = JSON.stringify(payload, null, 2)
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${id}.robo-plugin.json`
+  a.click()
+  URL.revokeObjectURL(url)
+  studioStream.pushDiyAlert('info', 'PluginStore', `已导出 ${id}.robo-plugin.json`)
+  setDiyStatus(`已导出 ${id}.robo-plugin.json`)
+}
+
+function triggerImportRoboPlugin(): void {
+  pluginImportInputRef.value?.click()
+}
+
+async function handleImportRoboPluginChange(evt: Event): Promise<void> {
+  const input = evt.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+
+  try {
+    const raw = await file.text()
+    const parsed = JSON.parse(raw) as Partial<PersistedDiyPlugin> | Array<Partial<PersistedDiyPlugin>>
+    const items = Array.isArray(parsed) ? parsed : [parsed]
+    let importedCount = 0
+
+    for (const item of items) {
+      if (!item || typeof item.code !== 'string') continue
+      const kind: PersistedDiyPlugin['kind'] =
+        item.kind === 'layer_3d' || item.kind === 'auditor' || item.kind === 'watchdog'
+          ? item.kind
+          : 'layer_3d'
+      const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : file.name.replace(/\.robo-plugin\.json$/i, '')
+      const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : slugifyPluginId(name, kind)
+      const plugin: PersistedDiyPlugin = {
+        id,
+        name,
+        kind,
+        code: item.code,
+        enabled: item.enabled !== false,
+        updated_at_ms: Date.now()
+      }
+      await studioStream.saveDiyPlugin(plugin)
+      loadPluginIntoEditor(plugin)
+      if (plugin.enabled) {
+        startPersistedPlugin(plugin)
+      }
+      importedCount += 1
+    }
+
+    if (importedCount === 0) {
+      setDiyStatus('导入失败：无效的 .robo-plugin.json 格式')
+      return
+    }
+    await refreshPersistedPlugins(false)
+    studioStream.pushDiyAlert('info', 'PluginStore', `已导入 ${importedCount} 个插件 (${file.name})`)
+    setDiyStatus(`已导入 ${importedCount} 个插件`)
+  } catch (err) {
+    setDiyStatus(`导入解析异常: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 function exportTsPluginTemplate(): void {
   const templateCode = `import * as THREE from 'three'
 import type { SceneLayerContext, SceneLayerPlugin } from '@/sdk/types'
@@ -663,10 +989,18 @@ const avgGripper = computed(() => {
 
 const recentAlerts = computed(() => [...studioStream.diyAlerts.value].reverse())
 
+onMounted(() => {
+  void refreshPersistedPlugins(true)
+})
+
 onBeforeUnmount(() => {
   unsubScan?.()
   unsubTelemetry?.()
   unsubPoseGraph?.()
+  for (const stop of persistedCleanups.values()) {
+    stop()
+  }
+  persistedCleanups.clear()
   if (statusTimer !== null) window.clearTimeout(statusTimer)
 })
 </script>
@@ -709,10 +1043,10 @@ onBeforeUnmount(() => {
           type="button"
           class="tpl-btn"
           :class="{
-            'is-selected': selectedTemplateId === tpl.id,
+            'is-selected': selectedTemplateId === tpl.id && !editingPluginId,
             'is-running': activeScripts[tpl.id]
           }"
-          @click="selectedTemplateId = tpl.id"
+          @click="selectTemplate(tpl.id)"
         >
           <span class="tpl-dot" :class="{ 'is-on': activeScripts[tpl.id] }" />
           <span>{{ tpl.name }}</span>
@@ -722,6 +1056,39 @@ onBeforeUnmount(() => {
       <div class="tpl-hint-row">
         <span class="rs-badge rs-badge--blue">{{ currentTemplate.badge }}</span>
         <span class="tpl-hint">{{ currentTemplate.hint }}</span>
+      </div>
+
+      <!-- Plugin Name & Import/Export Row -->
+      <div class="plugin-meta-row">
+        <input
+          v-model="pluginNameInput"
+          type="text"
+          class="rs-input plugin-name-input"
+          placeholder="自定义插件名称（保存至 ~/.robostudio/plugins/）"
+        />
+        <input
+          ref="pluginImportInputRef"
+          type="file"
+          class="hidden-file-input"
+          accept=".json,.robo-plugin.json,application/json"
+          @change="handleImportRoboPluginChange"
+        />
+        <button
+          type="button"
+          class="rs-btn btn-compact"
+          title="导入 .robo-plugin.json 插件包"
+          @click="triggerImportRoboPlugin"
+        >
+          导入 .robo-plugin.json
+        </button>
+        <button
+          type="button"
+          class="rs-btn btn-compact"
+          title="导出当前插件为 .robo-plugin.json"
+          @click="exportRoboPluginJson"
+        >
+          导出 .robo-plugin.json
+        </button>
       </div>
 
       <textarea
@@ -737,6 +1104,14 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
+          class="rs-btn rs-btn--ok"
+          :disabled="savingPlugin"
+          @click="saveCurrentAsPersistedPlugin"
+        >
+          {{ savingPlugin ? '保存中...' : '持久化保存' }}
+        </button>
+        <button
+          type="button"
           class="rs-btn rs-btn--danger"
           :disabled="!activeScripts[selectedTemplateId]"
           @click="stopTemplate(selectedTemplateId)"
@@ -744,9 +1119,70 @@ onBeforeUnmount(() => {
           停止
         </button>
         <button type="button" class="rs-btn" @click="exportTsPluginTemplate">
-          导出 .ts 插件模板
+          导出 .ts 模板
         </button>
         <span v-if="diyStatus" class="diy-status">{{ diyStatus }}</span>
+      </div>
+
+      <!-- Persistent DIY Plugin Store List -->
+      <div class="persisted-store">
+        <div class="console-head">
+          <span class="rs-section-label">已持久化插件 (~/.robostudio/plugins/)</span>
+          <div class="console-tools">
+            <span class="rs-mono console-count">{{ savedPlugins.length }} 个</span>
+            <button
+              type="button"
+              class="rs-btn rs-btn--ghost console-clear"
+              :disabled="loadingSavedPlugins"
+              @click="refreshPersistedPlugins(false)"
+            >
+              {{ loadingSavedPlugins ? '刷新中' : '刷新' }}
+            </button>
+          </div>
+        </div>
+        <div v-if="savedPlugins.length === 0" class="store-empty">
+          暂无已保存插件，点击「持久化保存」后重启或刷新页面将自动恢复运行。
+        </div>
+        <div v-else class="store-list">
+          <div
+            v-for="plugin in savedPlugins"
+            :key="plugin.id"
+            class="store-item"
+            :class="{ 'is-editing': editingPluginId === plugin.id }"
+          >
+            <button
+              type="button"
+              class="store-item-main"
+              :title="`点击载入编辑 (${plugin.id})`"
+              @click="loadPluginIntoEditor(plugin)"
+            >
+              <span
+                class="tpl-dot"
+                :class="{ 'is-on': plugin.enabled && runningPersistedIds[plugin.id] }"
+              />
+              <span class="store-name">{{ plugin.name }}</span>
+              <span class="rs-badge">{{ kindBadgeLabel(plugin.kind) }}</span>
+            </button>
+            <div class="store-item-actions">
+              <button
+                type="button"
+                class="rs-btn btn-xs"
+                :class="plugin.enabled ? 'rs-btn--ok' : ''"
+                @click="togglePersistedPlugin(plugin)"
+              >
+                {{ plugin.enabled ? '已启用' : '已停用' }}
+              </button>
+              <button
+                type="button"
+                class="rs-btn rs-btn--danger btn-xs"
+                title="永久删除此持久化插件"
+                @click="deletePersistedPlugin(plugin)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Compact Live DIY Console -->
@@ -1068,6 +1504,102 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--text-soft);
   line-height: 1.35;
+}
+
+.plugin-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.plugin-name-input {
+  flex: 1 1 130px;
+  min-width: 110px;
+  height: 24px;
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.btn-compact {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 10px;
+}
+
+.btn-xs {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+
+.persisted-store {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.store-empty {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.store-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 116px;
+  overflow-y: auto;
+}
+
+.store-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+
+  &.is-editing {
+    border-color: var(--signal-blue);
+    background: var(--surface-active);
+  }
+}
+
+.store-item-main {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-align: left;
+  color: var(--text);
+}
+
+.store-name {
+  font-size: 11px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.store-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .diy-editor {

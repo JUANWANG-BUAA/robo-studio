@@ -1,14 +1,35 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { studioStream } from '../sdk/binaryClient'
-import type { TimelineMark } from '../sdk/types'
+import type { EpisodeSliceResult, TimelineMark } from '../sdk/types'
 
 const SPEEDS = [0.25, 0.5, 1, 2, 4]
+
+const SLICE_TAGS: ReadonlyArray<{ value: 'success' | 'failure' | 'edge_case'; label: string }> = [
+  { value: 'success', label: '成功 success' },
+  { value: 'failure', label: '失败 failure' },
+  { value: 'edge_case', label: '边缘 edge_case' }
+]
+
+const SLICE_FORMATS: ReadonlyArray<{ value: 'mcap' | 'lerobot_jsonl'; label: string }> = [
+  { value: 'mcap', label: 'MCAP v0' },
+  { value: 'lerobot_jsonl', label: 'LeRobot JSONL' }
+]
 
 const trackRef = ref<HTMLElement | null>(null)
 const isScrubbing = ref(false)
 const scrubRatio = ref<number | null>(null)
 const hoveredMark = ref<TimelineMark | null>(null)
+
+// Episode Range Slicing state
+const sliceMode = ref(false)
+const sliceInRatio = ref(0.15)
+const sliceOutRatio = ref(0.75)
+const draggingHandle = ref<'in' | 'out' | null>(null)
+const sliceTag = ref<'success' | 'failure' | 'edge_case'>('success')
+const sliceFormat = ref<'mcap' | 'lerobot_jsonl'>('mcap')
+const slicing = ref(false)
+const sliceResult = ref<EpisodeSliceResult | null>(null)
 
 const telemetry = computed(() => studioStream.latestTelemetry.value)
 const mode = computed(() => telemetry.value?.mode ?? 'live')
@@ -36,11 +57,28 @@ const displayElapsedSec = computed(() => {
 
 const displayTotalSec = computed(() => Math.max(0, durationNs.value / 1e9))
 
+const sliceStartNs = computed(() =>
+  Math.round(startNs.value + sliceInRatio.value * durationNs.value)
+)
+const sliceEndNs = computed(() =>
+  Math.round(startNs.value + sliceOutRatio.value * durationNs.value)
+)
+const sliceInSec = computed(() => Math.max(0, (sliceStartNs.value - startNs.value) / 1e9))
+const sliceOutSec = computed(() => Math.max(0, (sliceEndNs.value - startNs.value) / 1e9))
+const sliceDurationSec = computed(() => Math.max(0, sliceOutSec.value - sliceInSec.value))
+
 function formatTime(sec: number): string {
   const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0)
   const mins = Math.floor(clamped / 60)
   const rem = clamped - mins * 60
   return `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
 }
 
 function markPercent(mark: TimelineMark): number {
@@ -79,6 +117,55 @@ function seekToMark(mark: TimelineMark): void {
     action: 'seek',
     cursor_ns: mark.ts_ns
   })
+}
+
+function toggleSliceMode(): void {
+  sliceMode.value = !sliceMode.value
+  if (sliceMode.value) {
+    sliceResult.value = null
+    const cur = progressRatio.value
+    if (sliceInRatio.value >= sliceOutRatio.value - 0.02) {
+      const startR = Math.max(0, Math.min(0.8, cur - 0.15))
+      const endR = Math.min(1, Math.max(startR + 0.15, cur + 0.25))
+      sliceInRatio.value = startR
+      sliceOutRatio.value = endR
+    }
+  }
+}
+
+function setInToCursor(): void {
+  const cur = progressRatio.value
+  if (cur >= sliceOutRatio.value - 0.01) {
+    sliceOutRatio.value = Math.min(1, cur + 0.05)
+  }
+  sliceInRatio.value = Math.min(cur, Math.max(0, sliceOutRatio.value - 0.01))
+  sliceResult.value = null
+}
+
+function setOutToCursor(): void {
+  const cur = progressRatio.value
+  if (cur <= sliceInRatio.value + 0.01) {
+    sliceInRatio.value = Math.max(0, cur - 0.05)
+  }
+  sliceOutRatio.value = Math.max(cur, Math.min(1, sliceInRatio.value + 0.01))
+  sliceResult.value = null
+}
+
+async function exportEpisodeSlice(): Promise<void> {
+  if (slicing.value) return
+  slicing.value = true
+  sliceResult.value = null
+  try {
+    const res = await studioStream.sliceEpisode({
+      start_ns: sliceStartNs.value,
+      end_ns: sliceEndNs.value,
+      tag: sliceTag.value,
+      format: sliceFormat.value
+    })
+    sliceResult.value = res ?? { ok: false, error: '切片接口无响应' }
+  } finally {
+    slicing.value = false
+  }
 }
 
 function ratioFromPointer(clientX: number): number {
@@ -122,10 +209,111 @@ function onTrackPointerUp(e: PointerEvent): void {
   isScrubbing.value = false
   scrubRatio.value = null
 }
+
+function onHandlePointerDown(which: 'in' | 'out', e: PointerEvent): void {
+  const target = e.currentTarget as HTMLElement | null
+  if (!target) return
+  e.preventDefault()
+  e.stopPropagation()
+  target.setPointerCapture(e.pointerId)
+  draggingHandle.value = which
+  sliceResult.value = null
+}
+
+function onHandlePointerMove(e: PointerEvent): void {
+  if (!draggingHandle.value) return
+  e.stopPropagation()
+  const ratio = ratioFromPointer(e.clientX)
+  if (draggingHandle.value === 'in') {
+    sliceInRatio.value = Math.max(0, Math.min(sliceOutRatio.value - 0.01, ratio))
+  } else {
+    sliceOutRatio.value = Math.min(1, Math.max(sliceInRatio.value + 0.01, ratio))
+  }
+}
+
+function onHandlePointerUp(e: PointerEvent): void {
+  if (!draggingHandle.value) return
+  e.stopPropagation()
+  draggingHandle.value = null
+}
 </script>
 
 <template>
   <footer class="timeline-bar">
+    <!-- Inline Episode Slice Export Bar (shown when slice mode active) -->
+    <div v-if="sliceMode" class="slice-popover" role="region" aria-label="片段切片与数据集导出">
+      <div class="slice-group">
+        <span class="rs-section-label">Episode 切片</span>
+        <span class="rs-badge rs-badge--blue rs-mono">
+          [{{ formatTime(sliceInSec) }} .. {{ formatTime(sliceOutSec) }}] ({{ sliceDurationSec.toFixed(1) }}s)
+        </span>
+        <button
+          type="button"
+          class="rs-btn btn-xs"
+          title="将当前播放头设为切片起点 [In]"
+          @click="setInToCursor"
+        >
+          设为起点 [In]
+        </button>
+        <button
+          type="button"
+          class="rs-btn btn-xs"
+          title="将当前播放头设为切片终点 Out]"
+          @click="setOutToCursor"
+        >
+          设为终点 Out]
+        </button>
+      </div>
+
+      <div class="slice-group">
+        <select v-model="sliceTag" class="rs-input slice-select" aria-label="片段标签">
+          <option v-for="t in SLICE_TAGS" :key="t.value" :value="t.value">
+            {{ t.label }}
+          </option>
+        </select>
+
+        <select v-model="sliceFormat" class="rs-input slice-select" aria-label="导出格式">
+          <option v-for="f in SLICE_FORMATS" :key="f.value" :value="f.value">
+            {{ f.label }}
+          </option>
+        </select>
+
+        <button
+          type="button"
+          class="rs-btn rs-btn--primary btn-xs"
+          :disabled="slicing"
+          @click="exportEpisodeSlice"
+        >
+          {{ slicing ? '导出中...' : '导出切片' }}
+        </button>
+      </div>
+
+      <div v-if="sliceResult" class="slice-result">
+        <template v-if="sliceResult.ok">
+          <span class="rs-badge rs-badge--ok rs-mono">
+            {{ sliceResult.frames_kept ?? 0 }} 帧
+          </span>
+          <span v-if="sliceResult.crc_verified" class="rs-badge rs-badge--ok rs-mono">
+            CRC ✓
+          </span>
+          <span v-if="sliceResult.bytes_written" class="rs-mono result-bytes">
+            {{ formatBytes(sliceResult.bytes_written) }}
+          </span>
+          <a
+            v-if="sliceResult.download_url"
+            :href="sliceResult.download_url"
+            :download="sliceResult.filename || 'episode_slice'"
+            class="rs-btn rs-btn--ok btn-xs slice-download"
+          >
+            下载 {{ sliceResult.filename || '切片文件' }}
+          </a>
+        </template>
+        <span v-else class="slice-error">
+          {{ sliceResult.error || '切片导出失败' }}
+        </span>
+      </div>
+    </div>
+
     <div class="timeline-left">
       <span
         class="rs-badge"
@@ -195,6 +383,43 @@ function onTrackPointerUp(e: PointerEvent): void {
           <div class="scrubber-fill" :style="{ width: `${progressRatio * 100}%` }" />
         </div>
 
+        <!-- Slice [In .. Out] Highlight Bracket & Handles -->
+        <template v-if="sliceMode">
+          <div
+            class="slice-range-band"
+            :style="{
+              left: `${sliceInRatio * 100}%`,
+              width: `${Math.max(0.5, (sliceOutRatio - sliceInRatio) * 100)}%`
+            }"
+          />
+          <button
+            type="button"
+            class="slice-handle slice-handle--in rs-mono"
+            :style="{ left: `${sliceInRatio * 100}%` }"
+            title="拖动调整切片起点 [In]"
+            @pointerdown="onHandlePointerDown('in', $event)"
+            @pointermove="onHandlePointerMove"
+            @pointerup="onHandlePointerUp"
+            @pointercancel="onHandlePointerUp"
+            @click.stop
+          >
+            [
+          </button>
+          <button
+            type="button"
+            class="slice-handle slice-handle--out rs-mono"
+            :style="{ left: `${sliceOutRatio * 100}%` }"
+            title="拖动调整切片终点 Out]"
+            @pointerdown="onHandlePointerDown('out', $event)"
+            @pointermove="onHandlePointerMove"
+            @pointerup="onHandlePointerUp"
+            @pointercancel="onHandlePointerUp"
+            @click.stop
+          >
+            ]
+          </button>
+        </template>
+
         <!-- Event Mark Pins -->
         <button
           v-for="(mark, idx) in marks"
@@ -237,6 +462,15 @@ function onTrackPointerUp(e: PointerEvent): void {
       <button
         type="button"
         class="rs-btn"
+        :class="{ 'rs-btn--primary': sliceMode }"
+        title="开启/关闭片段区间切片与 MCAP / LeRobot 导出"
+        @click="toggleSliceMode"
+      >
+        切片
+      </button>
+      <button
+        type="button"
+        class="rs-btn"
         :class="{ 'rs-btn--ok': mode === 'live' }"
         title="跳转至实时流末端"
         @click="jumpToLive"
@@ -249,6 +483,7 @@ function onTrackPointerUp(e: PointerEvent): void {
 
 <style scoped lang="scss">
 .timeline-bar {
+  position: relative;
   height: 52px;
   min-height: 52px;
   padding: 0 12px;
@@ -258,6 +493,65 @@ function onTrackPointerUp(e: PointerEvent): void {
   background: var(--panel);
   border-top: 1px solid var(--line);
   user-select: none;
+}
+
+.slice-popover {
+  position: absolute;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  box-shadow: var(--shadow-elevated);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  max-width: calc(100vw - 24px);
+}
+
+.slice-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.slice-select {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.slice-result {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+
+.result-bytes {
+  font-size: 10px;
+  color: var(--text-soft);
+}
+
+.slice-download {
+  text-decoration: none;
+}
+
+.slice-error {
+  font-size: 11px;
+  color: var(--signal-danger);
 }
 
 .timeline-left {
@@ -348,6 +642,43 @@ function onTrackPointerUp(e: PointerEvent): void {
 .scrubber-fill {
   height: 100%;
   background: var(--signal-blue);
+}
+
+.slice-range-band {
+  position: absolute;
+  top: 50%;
+  height: 12px;
+  transform: translateY(-50%);
+  background: var(--surface-active);
+  border-top: 1px solid var(--signal-warn);
+  border-bottom: 1px solid var(--signal-warn);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.slice-handle {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 20px;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--signal-warn);
+  background: var(--panel);
+  color: var(--signal-warn);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ew-resize;
+  z-index: 4;
+
+  &:hover {
+    background: var(--panel-soft);
+  }
 }
 
 .scrubber-mark {

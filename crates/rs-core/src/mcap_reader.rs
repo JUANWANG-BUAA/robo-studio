@@ -5,12 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ws_codec::base64_decode;
+
+const MAX_CHUNK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
 pub const MCAP_MAGIC: [u8; 8] = [0x89, b'M', b'C', b'A', b'P', 0x30, b'\r', b'\n'];
 
@@ -199,6 +202,19 @@ impl McapRecording {
         self.path.as_deref().and_then(Path::parent)
     }
 
+    /// Returns the `message_encoding` (e.g. `"json"` or `"cdr"`) for a given `channel_id`.
+    pub fn channel_encoding(&self, channel_id: u16) -> Option<&str> {
+        self.channels
+            .get(&channel_id)
+            .map(|c| c.message_encoding.as_str())
+    }
+
+    /// Returns the schema name (e.g. `"sensor_msgs/msg/PointCloud2"`) for a given `channel_id`.
+    pub fn schema_name_for_channel(&self, channel_id: u16) -> Option<&str> {
+        let ch = self.channels.get(&channel_id)?;
+        self.schemas.get(&ch.schema_id).map(|s| s.name.as_str())
+    }
+
     pub fn summary(&self, display_name: Option<String>) -> McapFileSummary {
         let path_str = self
             .path
@@ -330,7 +346,7 @@ fn parse_records(
                 let mut cur = 0usize;
                 let _msg_start = read_u64_le(payload, &mut cur)?;
                 let _msg_end = read_u64_le(payload, &mut cur)?;
-                let _uncomp_size = read_u64_le(payload, &mut cur)?;
+                let uncomp_size = read_u64_le(payload, &mut cur)?;
                 let _uncomp_crc = read_u32_le(payload, &mut cur)?;
                 let compression = read_string(payload, &mut cur)?;
                 let records = read_bytes(payload, &mut cur)?;
@@ -345,6 +361,59 @@ fn parse_records(
                         channels,
                         messages,
                     )?;
+                } else if compression.eq_ignore_ascii_case("zstd") {
+                    let mut dec = ruzstd::StreamingDecoder::new(records)
+                        .map_err(|e| format!("MCAP zstd chunk init failed: {e}"))?;
+                    let mut decompressed = Vec::with_capacity(
+                        (uncomp_size as usize).min(16 * 1024 * 1024),
+                    );
+                    dec.by_ref()
+                        .take(MAX_CHUNK_DECOMPRESSED_BYTES as u64)
+                        .read_to_end(&mut decompressed)
+                        .map_err(|e| format!("MCAP zstd chunk decode failed: {e}"))?;
+                    parse_records(
+                        &decompressed,
+                        0,
+                        decompressed.len(),
+                        profile,
+                        library,
+                        schemas,
+                        channels,
+                        messages,
+                    )?;
+                } else if compression.eq_ignore_ascii_case("lz4") {
+                    let mut decompressed = Vec::with_capacity(
+                        (uncomp_size as usize).min(16 * 1024 * 1024),
+                    );
+                    let frame_res = {
+                        let mut dec = lz4_flex::frame::FrameDecoder::new(records);
+                        dec.by_ref()
+                            .take(MAX_CHUNK_DECOMPRESSED_BYTES as u64)
+                            .read_to_end(&mut decompressed)
+                    };
+                    if frame_res.is_err() || (decompressed.is_empty() && uncomp_size > 0) {
+                        if uncomp_size > 0
+                            && (uncomp_size as usize) <= MAX_CHUNK_DECOMPRESSED_BYTES
+                        {
+                            decompressed =
+                                lz4_flex::block::decompress(records, uncomp_size as usize)
+                                    .map_err(|e| format!("MCAP lz4 chunk decode failed: {e}"))?;
+                        } else if let Err(e) = frame_res {
+                            return Err(format!("MCAP lz4 frame decode failed: {e}"));
+                        }
+                    }
+                    parse_records(
+                        &decompressed,
+                        0,
+                        decompressed.len(),
+                        profile,
+                        library,
+                        schemas,
+                        channels,
+                        messages,
+                    )?;
+                } else {
+                    return Err(format!("unsupported MCAP chunk compression '{compression}'"));
                 }
             }
             OP_DATA_END | OP_STATISTICS | OP_FOOTER => {}
@@ -647,5 +716,84 @@ mod tests {
             let idx = rec.seek(mid);
             assert!(idx <= rec.messages.len());
         }
+    }
+
+    #[test]
+    fn decodes_lz4_frame_and_block_compressed_mcap_chunks() {
+        use crate::cdr::{decode_pointcloud2_cdr, encode_pointcloud2_cdr};
+        use crate::mcap_writer::{
+            encode_channel_record, encode_message_record, encode_schema_record, verify_mcap_crc,
+            McapWriter,
+        };
+        use std::io::Write;
+
+        let pts = vec![[1.0f32, 2.0, 0.5, 0.8], [-3.0, 4.0, 1.2, 0.4]];
+        let cdr_bytes = encode_pointcloud2_cdr("lidar", 10, 0, &pts);
+
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&encode_schema_record(
+            1,
+            "sensor_msgs/msg/PointCloud2",
+            "ros2msg",
+            b"",
+        ));
+        inner.extend_from_slice(&encode_channel_record(
+            1,
+            1,
+            "/livox/lidar",
+            "cdr",
+            &BTreeMap::new(),
+        ));
+        inner.extend_from_slice(&encode_message_record(1, 0, 10_000_000_000, 10_000_000_000, &cdr_bytes));
+        inner.extend_from_slice(&encode_message_record(1, 1, 10_100_000_000, 10_100_000_000, &cdr_bytes));
+
+        // 1. LZ4 Frame compressed chunk
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        enc.write_all(&inner).unwrap();
+        let lz4_frame = enc.finish().unwrap();
+
+        let mut ch_counts = BTreeMap::new();
+        ch_counts.insert(1u16, 2u64);
+        let mut writer = McapWriter::new("ros2", "test-lz4-frame");
+        writer.write_chunk(
+            "lz4",
+            &inner,
+            &lz4_frame,
+            10_000_000_000,
+            10_100_000_000,
+            2,
+            &ch_counts,
+        );
+        let mcap_frame = writer.finish();
+        assert!(verify_mcap_crc(&mcap_frame).expect("lz4 frame crc"));
+        let rec = McapRecording::from_bytes(&mcap_frame).expect("parse lz4 frame mcap");
+        assert_eq!(rec.messages.len(), 2);
+        assert_eq!(rec.channel_encoding(1), Some("cdr"));
+        assert_eq!(
+            rec.schema_name_for_channel(1),
+            Some("sensor_msgs/msg/PointCloud2")
+        );
+        let decoded = decode_pointcloud2_cdr(&rec.messages[0].data).expect("decode cdr pc2");
+        assert_eq!(decoded, pts);
+
+        // 2. LZ4 Block fallback compressed chunk
+        let lz4_block = lz4_flex::block::compress(&inner);
+        let mut writer2 = McapWriter::new("ros2", "test-lz4-block");
+        writer2.write_chunk(
+            "lz4",
+            &inner,
+            &lz4_block,
+            10_000_000_000,
+            10_100_000_000,
+            2,
+            &ch_counts,
+        );
+        let mcap_block = writer2.finish();
+        let rec2 = McapRecording::from_bytes(&mcap_block).expect("parse lz4 block mcap");
+        assert_eq!(rec2.messages.len(), 2);
+        assert_eq!(
+            decode_pointcloud2_cdr(&rec2.messages[1].data).expect("decode cdr pc2 block"),
+            pts
+        );
     }
 }

@@ -227,6 +227,79 @@ export interface DiyAlertEntry {
   msg: string
 }
 
+export interface CompressedVideoFrame {
+  timestampNs: number
+  seq: number
+  camId: number
+  /** 0 = jpeg/mjpeg, 1 = h264_annexb, 2 = png/bmp */
+  codec: 0 | 1 | 2
+  rawKb: number
+  width: number
+  height: number
+  frameSeq: number
+  data: Uint8Array
+}
+
+export interface NavGoal {
+  x: number
+  y: number
+  yaw: number
+}
+
+export interface JointStatesPayload {
+  timestampNs: number
+  robot_id: string
+  names: string[]
+  positions: number[]
+  velocities: number[]
+  efforts: number[]
+  ee_target: [number, number, number]
+  nav_goal?: NavGoal | null
+}
+
+export interface GaussianSplatBatch {
+  timestampNs: number
+  seq: number
+  reset: boolean
+  splatCount: number
+  /** Packed Float32Array stride 14: [cx,cy,cz, sx,sy,sz, qx,qy,qz,qw, r,g,b, opacity] (ROS Z-up) */
+  data: Float32Array
+}
+
+export interface OctreeLevelStat {
+  level: number
+  voxel_m: number
+  point_count: number
+}
+
+export interface OctreeStats {
+  ok: boolean
+  total_points: number
+  levels: OctreeLevelStat[]
+  memory_mb: number
+}
+
+export interface EpisodeSliceResult {
+  ok: boolean
+  filename?: string
+  download_url?: string
+  format?: string
+  tag?: string
+  frames_kept?: number
+  bytes_written?: number
+  crc_verified?: boolean
+  error?: string
+}
+
+export interface PersistedDiyPlugin {
+  id: string
+  name: string
+  kind: 'layer_3d' | 'auditor' | 'watchdog'
+  code: string
+  enabled: boolean
+  updated_at_ms?: number
+}
+
 // ==================== Studio Plugin SDK Contracts ====================
 
 export interface PanelPluginManifest {
@@ -264,6 +337,8 @@ export interface SceneLayerPlugin {
   onCameraFrame?(cam: CameraRgbFrame): void
   onMetrics?(metrics: StudioMetrics): void
   onVlaOverlay?(vla: VlaVlmOverlayPayload): void
+  onJointStates?(joints: JointStatesPayload): void
+  onGaussianSplats?(batch: GaussianSplatBatch): void
   /** Optional per-frame tick */
   update?(dtSec: number): void
   /** Optional slice & shader uniform updates */
@@ -325,5 +400,8 @@ export interface StudioStreamEvents {
   cameraFrame: CameraRgbFrame
   telemetry: TelemetryTimelinePayload
   vlaOverlay: VlaVlmOverlayPayload
+  compressedVideo: CompressedVideoFrame
+  jointStates: JointStatesPayload
+  gaussianSplats: GaussianSplatBatch
   connected: boolean
 }

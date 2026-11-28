@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mcap_reader::McapRecording;
 use crate::tf::{euler_zyx_to_quat, quat_normalize, quat_to_euler_zyx, rotate_vec3};
+use crate::wire::GaussianSplat;
 
 const MAX_LZF_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_POINTS_CAP: usize = 10_000_000;
@@ -744,6 +745,233 @@ pub fn parse_ply_bytes(bytes: &[u8]) -> Result<ParsedPointCloud, String> {
     }
 }
 
+/// Fast check for whether a PLY buffer contains standard 3D Gaussian Splatting properties
+/// (`f_dc_0`, `scale_0`, `rot_0`, `opacity`).
+pub fn is_gaussian_ply_bytes(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"ply") {
+        return false;
+    }
+    let header_slice = &bytes[..bytes.len().min(8192)];
+    let text = String::from_utf8_lossy(header_slice);
+    text.contains("f_dc_0") && text.contains("scale_0") && text.contains("rot_0")
+}
+
+/// Parses a standard 3D Gaussian Splatting `.ply` (`ascii` or `binary_little_endian`)
+/// with properties `x, y, z, f_dc_0..2, scale_0..2, rot_0..3, opacity` into `Vec<GaussianSplat>`.
+///
+/// Output per splat (`[f32; 14]`): `[cx, cy, cz, sx, sy, sz, qx, qy, qz, qw, r, g, b, opacity]`.
+pub fn parse_gaussian_ply_bytes(bytes: &[u8]) -> Result<Vec<GaussianSplat>, String> {
+    if !bytes.starts_with(b"ply") {
+        return Err("missing 'ply' magic header".to_string());
+    }
+
+    let mut pos = 0usize;
+    let mut format_str: Option<String> = None;
+    let mut in_vertex = false;
+    let mut vertex_count: Option<usize> = None;
+    let mut props: Vec<(String, PcdFieldType, usize)> = Vec::new();
+    let mut data_offset: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| pos + p)
+            .unwrap_or(bytes.len());
+        let line_raw = &bytes[pos..line_end];
+        let next_pos = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+        let line = std::str::from_utf8(line_raw)
+            .map_err(|e| format!("invalid UTF-8 in 3DGS PLY header: {e}"))?
+            .trim();
+        pos = next_pos;
+
+        if line.is_empty() || line.starts_with("comment") || line == "ply" {
+            continue;
+        }
+        if line == "end_header" {
+            data_offset = Some(pos);
+            break;
+        }
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        match toks[0] {
+            "format" if toks.len() >= 2 => {
+                format_str = Some(toks[1].to_ascii_lowercase());
+            }
+            "element" if toks.len() >= 3 => {
+                if toks[1] == "vertex" {
+                    in_vertex = true;
+                    vertex_count = Some(
+                        toks[2]
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid 3DGS PLY vertex count: {e}"))?,
+                    );
+                } else {
+                    in_vertex = false;
+                }
+            }
+            "property" if in_vertex && toks.len() >= 3 => {
+                if toks[1] == "list" {
+                    return Err("list property inside 3DGS PLY vertex is unsupported".to_string());
+                }
+                let (ftype, fsize) = match toks[1] {
+                    "float" | "float32" => (PcdFieldType::Float, 4),
+                    "double" | "float64" => (PcdFieldType::Float, 8),
+                    "char" | "int8" => (PcdFieldType::Signed, 1),
+                    "short" | "int16" => (PcdFieldType::Signed, 2),
+                    "int" | "int32" => (PcdFieldType::Signed, 4),
+                    "uchar" | "uint8" => (PcdFieldType::Unsigned, 1),
+                    "ushort" | "uint16" => (PcdFieldType::Unsigned, 2),
+                    "uint" | "uint32" => (PcdFieldType::Unsigned, 4),
+                    other => return Err(format!("unsupported 3DGS PLY property type '{other}'")),
+                };
+                props.push((toks[2].to_ascii_lowercase(), ftype, fsize));
+            }
+            _ => {}
+        }
+        if pos > 64 * 1024 {
+            return Err("3DGS PLY header exceeded 64KB without end_header".to_string());
+        }
+    }
+
+    let data_offset = data_offset.ok_or_else(|| "missing end_header in 3DGS PLY".to_string())?;
+    let fmt = format_str.ok_or_else(|| "missing format in 3DGS PLY header".to_string())?;
+    let n = vertex_count.ok_or_else(|| "missing 'element vertex' in 3DGS PLY".to_string())?;
+    if n == 0 || n > MAX_POINTS_CAP {
+        return Err(format!("invalid 3DGS PLY vertex count: {n}"));
+    }
+
+    let find = |name: &str| props.iter().position(|p| p.0 == name);
+    let ix = find("x").ok_or_else(|| "3DGS PLY missing 'x'".to_string())?;
+    let iy = find("y").ok_or_else(|| "3DGS PLY missing 'y'".to_string())?;
+    let iz = find("z").ok_or_else(|| "3DGS PLY missing 'z'".to_string())?;
+    let if0 = find("f_dc_0").ok_or_else(|| "3DGS PLY missing 'f_dc_0'".to_string())?;
+    let if1 = find("f_dc_1").ok_or_else(|| "3DGS PLY missing 'f_dc_1'".to_string())?;
+    let if2 = find("f_dc_2").ok_or_else(|| "3DGS PLY missing 'f_dc_2'".to_string())?;
+    let is0 = find("scale_0").ok_or_else(|| "3DGS PLY missing 'scale_0'".to_string())?;
+    let is1 = find("scale_1").ok_or_else(|| "3DGS PLY missing 'scale_1'".to_string())?;
+    let is2 = find("scale_2").ok_or_else(|| "3DGS PLY missing 'scale_2'".to_string())?;
+    let ir0 = find("rot_0").ok_or_else(|| "3DGS PLY missing 'rot_0'".to_string())?;
+    let ir1 = find("rot_1").ok_or_else(|| "3DGS PLY missing 'rot_1'".to_string())?;
+    let ir2 = find("rot_2").ok_or_else(|| "3DGS PLY missing 'rot_2'".to_string())?;
+    let ir3 = find("rot_3").ok_or_else(|| "3DGS PLY missing 'rot_3'".to_string())?;
+    let iop = find("opacity").ok_or_else(|| "3DGS PLY missing 'opacity'".to_string())?;
+
+    const SH_C0: f32 = 0.28209479177387814;
+    let build_splat = |vals: [f32; 14]| -> Option<GaussianSplat> {
+        let [cx, cy, cz, f0, f1, f2, s0, s1, s2, r0, r1, r2, r3, raw_op] = vals;
+        if !(cx.is_finite() && cy.is_finite() && cz.is_finite()) {
+            return None;
+        }
+        let sx = s0.clamp(-8.0, 4.0).exp();
+        let sy = s1.clamp(-8.0, 4.0).exp();
+        let sz = s2.clamp(-8.0, 4.0).exp();
+        // Standard 3DGS PLY stores rot_0..3 as (w, x, y, z) -> convert to (qx, qy, qz, qw)
+        let qn = (r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3).sqrt();
+        let (qx, qy, qz, qw) = if qn > 1e-8 {
+            (r1 / qn, r2 / qn, r3 / qn, r0 / qn)
+        } else {
+            (0.0, 0.0, 0.0, 1.0)
+        };
+        let r = (0.5 + SH_C0 * f0).clamp(0.0, 1.0);
+        let g = (0.5 + SH_C0 * f1).clamp(0.0, 1.0);
+        let b = (0.5 + SH_C0 * f2).clamp(0.0, 1.0);
+        let opacity = (1.0 / (1.0 + (-raw_op.clamp(-12.0, 12.0)).exp())).clamp(0.0, 1.0);
+        Some([cx, cy, cz, sx, sy, sz, qx, qy, qz, qw, r, g, b, opacity])
+    };
+
+    let payload = &bytes[data_offset..];
+    let mut out = Vec::with_capacity(n);
+
+    match fmt.as_str() {
+        "ascii" => {
+            let text = std::str::from_utf8(payload)
+                .map_err(|e| format!("invalid UTF-8 in 3DGS PLY ascii body: {e}"))?;
+            for line in text.lines().take(n) {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                let toks: Vec<&str> = l.split_whitespace().collect();
+                if toks.len() < props.len() {
+                    return Err("3DGS PLY ascii row truncated".to_string());
+                }
+                let vals = [
+                    parse_ascii_f32(toks[ix])?,
+                    parse_ascii_f32(toks[iy])?,
+                    parse_ascii_f32(toks[iz])?,
+                    parse_ascii_f32(toks[if0])?,
+                    parse_ascii_f32(toks[if1])?,
+                    parse_ascii_f32(toks[if2])?,
+                    parse_ascii_f32(toks[is0])?,
+                    parse_ascii_f32(toks[is1])?,
+                    parse_ascii_f32(toks[is2])?,
+                    parse_ascii_f32(toks[ir0])?,
+                    parse_ascii_f32(toks[ir1])?,
+                    parse_ascii_f32(toks[ir2])?,
+                    parse_ascii_f32(toks[ir3])?,
+                    parse_ascii_f32(toks[iop])?,
+                ];
+                if let Some(s) = build_splat(vals) {
+                    out.push(s);
+                }
+            }
+        }
+        "binary_little_endian" => {
+            let mut offsets = Vec::with_capacity(props.len());
+            let mut stride = 0usize;
+            for (_, _, sz) in &props {
+                offsets.push(stride);
+                stride = stride.checked_add(*sz).ok_or("3DGS PLY stride overflow")?;
+            }
+            let needed = n.checked_mul(stride).ok_or("3DGS PLY payload overflow")?;
+            if payload.len() < needed {
+                return Err(format!(
+                    "3DGS PLY binary truncated: need {needed} bytes, got {}",
+                    payload.len()
+                ));
+            }
+            let rd = |base: usize, idx: usize| -> Result<f32, String> {
+                read_scalar_le(payload, base + offsets[idx], props[idx].1, props[idx].2)
+            };
+            for p in 0..n {
+                let base = p * stride;
+                let vals = [
+                    rd(base, ix)?,
+                    rd(base, iy)?,
+                    rd(base, iz)?,
+                    rd(base, if0)?,
+                    rd(base, if1)?,
+                    rd(base, if2)?,
+                    rd(base, is0)?,
+                    rd(base, is1)?,
+                    rd(base, is2)?,
+                    rd(base, ir0)?,
+                    rd(base, ir1)?,
+                    rd(base, ir2)?,
+                    rd(base, ir3)?,
+                    rd(base, iop)?,
+                ];
+                if let Some(s) = build_splat(vals) {
+                    out.push(s);
+                }
+            }
+        }
+        other => return Err(format!("unsupported 3DGS PLY format '{other}'")),
+    }
+
+    if out.is_empty() {
+        return Err("3DGS PLY contained 0 valid splats".to_string());
+    }
+    Ok(out)
+}
+
 /// Parses a KITTI Velodyne `.bin` point cloud (`N * 4 * f32` little-endian `[x, y, z, intensity]`).
 pub fn parse_kitti_bin_bytes(bytes: &[u8]) -> Result<ParsedPointCloud, String> {
     if bytes.len() < 16 || bytes.len() % 16 != 0 {
@@ -1460,5 +1688,44 @@ mod tests {
         assert!(parse_kitti_bin_bytes(&[1, 2, 3]).is_err());
         assert!(parse_kitti_poses_str("1 2 3").is_err());
         assert!(parse_tum_poses_str("bad line").is_err());
+    }
+
+    #[test]
+    fn parses_gaussian_splatting_ply_ascii_and_binary() {
+        let ascii_ply = b"ply\nformat ascii 1.0\nelement vertex 2\n\
+            property float x\nproperty float y\nproperty float z\n\
+            property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+            property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+            end_header\n\
+            1.0 2.0 3.0 0.5 -0.5 0.0 2.0 -1.0 -0.5 0.0 1.0 0.0 0.0 0.0\n\
+            -2.0 4.0 1.5 1.0 1.0 -1.0 0.0 0.0 0.0 0.0 0.7071 0.0 0.0 0.7071\n";
+        assert!(is_gaussian_ply_bytes(ascii_ply));
+        let splats = parse_gaussian_ply_bytes(ascii_ply).expect("parse 3DGS ascii ply");
+        assert_eq!(splats.len(), 2);
+        assert!((splats[0][0] - 1.0).abs() < 1e-6);
+        assert!((splats[0][3] - (-1.0f32).exp()).abs() < 1e-5);
+        assert!((splats[0][9] - 1.0).abs() < 1e-5); // qw = 1
+        assert!(splats[0][13] > 0.85 && splats[0][13] < 0.92); // sigmoid(2.0)
+
+        // Binary LE 3DGS PLY
+        let mut bin_ply = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\n\
+            property float x\nproperty float y\nproperty float z\n\
+            property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+            property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+            end_header\n"
+            .to_vec();
+        for v in [
+            5.0f32, -1.0, 2.5, 0.0, 0.0, 0.0, 0.0, -2.0, -1.0, -0.5, 1.0, 0.0, 0.0, 0.0,
+        ] {
+            bin_ply.extend_from_slice(&v.to_le_bytes());
+        }
+        let bin_splats = parse_gaussian_ply_bytes(&bin_ply).expect("parse 3DGS bin ply");
+        assert_eq!(bin_splats.len(), 1);
+        assert!((bin_splats[0][0] - 5.0).abs() < 1e-6);
+        assert!((bin_splats[0][13] - 0.5).abs() < 1e-5); // sigmoid(0.0) = 0.5
     }
 }
