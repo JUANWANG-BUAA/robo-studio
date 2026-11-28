@@ -372,11 +372,17 @@ fn rapid_source_switch_timeline_seek_and_vla_prompt_stress_test() {
     let server = StudioServer::spawn(cfg).expect("spawn server");
     let addr = server.local_addr();
 
-    // Verify /api/datasets/list returns all 6 real datasets
+    let ds_root = dataset_dir();
+    let has_real_ds = ds_root.join("pcl_lidar/room_scan1.pcd").is_file()
+        && ds_root.join("mcap_conformance/OneMessage.mcap").is_file();
+
+    // Verify /api/datasets/list returns 200 OK (and all 6 real datasets when local fixtures exist)
     let (code, ds_list) = http_get_json(addr, "/api/datasets/list");
     assert_eq!(code, 200);
     assert_eq!(ds_list["ok"], true);
-    assert!(ds_list["datasets"].as_array().unwrap().len() >= 6);
+    if has_real_ds {
+        assert!(ds_list["datasets"].as_array().unwrap().len() >= 6);
+    }
 
     // Connect a live binary WS client and continuously drain + verify every RSB1 frame on a reader thread
     let mut ws = connect_binary_ws(addr);
@@ -411,9 +417,6 @@ fn rapid_source_switch_timeline_seek_and_vla_prompt_stress_test() {
         }
     });
 
-    let ds_root = dataset_dir();
-    let has_real_ds = ds_root.join("pcl_lidar/room_scan1.pcd").is_file()
-        && ds_root.join("mcap_conformance/OneMessage.mcap").is_file();
     let one_mcap = ds_root
         .join("mcap_conformance/OneMessage.mcap")
         .display()
