@@ -12,7 +12,9 @@ import { studioStream } from '@/sdk/binaryClient'
 import { rosToThreePos, rosToThreeQuat, rosYawToThreeYaw } from '../coords'
 import {
   BUILTIN_URDF_SIMPLECAR,
+  BUILTIN_URDF_SIMPLECAR_MESH,
   BUILTIN_URDF_SO101,
+  BUILTIN_URDF_SO101_MESH,
   buildUrdfThreeTree,
   parseUrdfXml,
   type BuiltUrdfThreeTree,
@@ -231,13 +233,22 @@ export class UrdfModelLayer implements SceneLayerPlugin {
   }
 
   private rebuildActiveUrdf(): void {
-    const preset = studioStream.activeUrdfPreset?.value ?? 'so101_arm'
+    const preset = studioStream.activeUrdfPreset?.value ?? 'so101_mesh'
     const customXml = studioStream.activeUrdfXml?.value
 
-    let xmlToParse = BUILTIN_URDF_SO101
+    let xmlToParse = BUILTIN_URDF_SO101_MESH
     let mountZ = SO101_DECK_MOUNT_Z_M
 
-    if (preset === 'simplecar_mobile') {
+    if (preset === 'so101_mesh') {
+      xmlToParse = BUILTIN_URDF_SO101_MESH
+      mountZ = SO101_DECK_MOUNT_Z_M
+    } else if (preset === 'simplecar_mesh') {
+      xmlToParse = BUILTIN_URDF_SIMPLECAR_MESH
+      mountZ = 0.0
+    } else if (preset === 'so101_arm') {
+      xmlToParse = BUILTIN_URDF_SO101
+      mountZ = SO101_DECK_MOUNT_Z_M
+    } else if (preset === 'simplecar_mobile') {
       xmlToParse = BUILTIN_URDF_SIMPLECAR
       mountZ = 0.0
     } else if (preset === 'custom' && customXml && customXml.trim().length > 0) {
@@ -261,7 +272,11 @@ export class UrdfModelLayer implements SceneLayerPlugin {
       mountZ = SO101_DECK_MOUNT_Z_M
     }
 
-    const tree = buildUrdfThreeTree(parsed)
+    const tree = buildUrdfThreeTree(parsed, {
+      onAssetLoaded: () => {
+        this.ctx?.requestRender()
+      }
+    })
     this.builtTree = tree
     this.urdfMountGroup.position.set(0, mountZ, 0)
     this.urdfMountGroup.add(tree.root)
@@ -273,7 +288,8 @@ export class UrdfModelLayer implements SceneLayerPlugin {
     }
 
     // Apply natural default ready pose for SO-101 before live joint stream arrives
-    if (preset !== 'simplecar_mobile' && !this.hasJointStates) {
+    const isSimpleCar = preset === 'simplecar_mobile' || preset === 'simplecar_mesh'
+    if (!isSimpleCar && !this.hasJointStates) {
       tree.joints.get('shoulder_pan')?.setPosition(0.12)
       tree.joints.get('shoulder_lift')?.setPosition(-0.28)
       tree.joints.get('elbow_flex')?.setPosition(0.55)
@@ -326,7 +342,10 @@ export class UrdfModelLayer implements SceneLayerPlugin {
     }
 
     // Drive SimpleCar preset joints from telemetry when no dedicated jointStates override them
-    if (!this.hasJointStates && this.builtTree?.name === 'simplecar_mobile') {
+    if (
+      !this.hasJointStates &&
+      (this.builtTree?.name === 'simplecar_mobile' || this.builtTree?.name === 'simplecar_mesh')
+    ) {
       const deg2rad = Math.PI / 180
       this.builtTree.joints.get('lift_joint')?.setPosition(metrics.lift_mm * 0.001)
       this.builtTree.joints.get('gimbal_yaw')?.setPosition(metrics.gimbal_yaw * deg2rad)

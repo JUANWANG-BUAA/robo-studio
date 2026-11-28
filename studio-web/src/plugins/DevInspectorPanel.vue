@@ -2,6 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   MSG_CAMERA_RGB24,
+  MSG_COMPRESSED_VIDEO,
+  MSG_GAUSSIAN_SPLATS,
+  MSG_JOINT_STATES,
   MSG_LIVE_SCAN_POINTS,
   MSG_POSE_GRAPH,
   MSG_TELEMETRY_TIMELINE,
@@ -10,7 +13,7 @@ import {
   MSG_VOXEL_CHUNK_DELTA,
   studioStream
 } from '../sdk/binaryClient'
-import type { DebugStatsPayload } from '../sdk/types'
+import type { DebugStatsPayload, Ros2CdrDecodeResponse } from '../sdk/types'
 
 interface RsbRowDef {
   code: number
@@ -25,7 +28,10 @@ const RSB_TYPES: ReadonlyArray<RsbRowDef> = [
   { code: MSG_POSE_GRAPH, hex: '0x04', name: 'PoseGraph' },
   { code: MSG_CAMERA_RGB24, hex: '0x05', name: 'CameraRgb24' },
   { code: MSG_TELEMETRY_TIMELINE, hex: '0x06', name: 'TelemetryTimeline' },
-  { code: MSG_VLA_VLM_OVERLAY, hex: '0x07', name: 'VlaVlmOverlay' }
+  { code: MSG_VLA_VLM_OVERLAY, hex: '0x07', name: 'VlaVlmOverlay' },
+  { code: MSG_COMPRESSED_VIDEO, hex: '0x08', name: 'CompressedVideo' },
+  { code: MSG_JOINT_STATES, hex: '0x09', name: 'JointStates' },
+  { code: MSG_GAUSSIAN_SPLATS, hex: '0x0A', name: 'GaussianSplats' }
 ]
 
 const DEFAULT_ROS2_TOPIC_MAP: Record<string, string> = {
@@ -40,6 +46,78 @@ const DEFAULT_ROS2_TOPIC_MAP: Record<string, string> = {
 const debugStats = ref<DebugStatsPayload | null>(null)
 const refreshing = ref(false)
 const actionFeedback = ref('')
+
+// ROS 2 Dynamic .msg CDR Reflection Workbench state
+const cdrMsgType = ref('robostudio_msgs/ImuDiag')
+const cdrSchemaText = ref(`std_msgs/Header header
+float64[3] accel
+float64[3] gyro
+string status
+float32[] temps
+bool calibrated`)
+const cdrPayloadText = ref(
+  JSON.stringify(
+    {
+      header: {
+        stamp: { sec: 1732772400, nanosec: 125000000 },
+        frame_id: 'imu_link'
+      },
+      accel: [0.042, -0.018, 9.807],
+      gyro: [0.0012, -0.0034, 0.0158],
+      status: 'NOMINAL_LOCK',
+      temps: [36.4, 38.1, 41.2],
+      calibrated: true
+    },
+    null,
+    2
+  )
+)
+const cdrRunning = ref(false)
+const cdrResult = ref<Ros2CdrDecodeResponse | null>(null)
+const cdrErrorMsg = ref('')
+
+async function runDynamicCdrDecode(): Promise<void> {
+  if (cdrRunning.value) return
+  cdrErrorMsg.value = ''
+  let parsedPayload: Record<string, unknown>
+  try {
+    const raw = JSON.parse(cdrPayloadText.value) as unknown
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      cdrErrorMsg.value = '示例 JSON 必须是对象结构'
+      return
+    }
+    parsedPayload = raw as Record<string, unknown>
+  } catch (err) {
+    cdrErrorMsg.value = `JSON 语法错误: ${err instanceof Error ? err.message : String(err)}`
+    return
+  }
+
+  cdrRunning.value = true
+  try {
+    const res = await studioStream.decodeRos2Cdr({
+      msg_type: cdrMsgType.value.trim() || 'robostudio_msgs/ImuDiag',
+      schema: cdrSchemaText.value,
+      payload: parsedPayload
+    })
+    cdrResult.value = res
+    if (!res.ok) {
+      cdrErrorMsg.value = res.error ?? 'CDR 编码/反射解码失败'
+    } else {
+      showFeedback(`动态 CDR 反射完成 (${res.cdr_bytes ?? 0} B)`)
+    }
+  } finally {
+    cdrRunning.value = false
+  }
+}
+
+const cdrDecodedJsonPretty = computed(() => {
+  if (!cdrResult.value?.decoded) return ''
+  try {
+    return JSON.stringify(cdrResult.value.decoded, null, 2)
+  } catch {
+    return String(cdrResult.value.decoded)
+  }
+})
 
 let feedbackTimer: number | null = null
 let pollTimer: number | null = null
@@ -255,10 +333,10 @@ onBeforeUnmount(() => {
       <span v-if="actionFeedback" class="action-feedback">{{ actionFeedback }}</span>
     </div>
 
-    <!-- Section 1: Binary Stream Profiler (RSB1 0x01..0x07) -->
+    <!-- Section 1: Binary Stream Profiler (RSB1 0x01..0x0A) -->
     <section class="insp-section">
       <div class="section-head">
-        <span class="rs-section-label">RSB1 二进制帧剖析 (0x01..0x07)</span>
+        <span class="rs-section-label">RSB1 二进制帧剖析 (0x01..0x0A)</span>
         <div class="head-badges">
           <span class="rs-badge rs-badge--blue">{{ throughputText }}</span>
           <span v-if="debugStats" class="rs-badge rs-badge--ok">
@@ -350,6 +428,87 @@ onBeforeUnmount(() => {
           <span class="topic-ent">{{ item.entityPath }}</span>
           <span class="topic-arrow">↔</span>
           <span class="topic-ros">{{ item.rosTopic }}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: ROS 2 Dynamic .msg CDR Reflection Workbench -->
+    <section class="insp-section">
+      <div class="section-head">
+        <span class="rs-section-label">ROS 2 动态 .msg CDR 反射</span>
+        <div class="head-badges">
+          <span v-if="cdrResult?.ok && cdrResult.cdr_bytes !== undefined" class="rs-badge rs-badge--ok">
+            {{ cdrResult.cdr_bytes }} B CDR
+          </span>
+          <span v-if="cdrResult?.numeric_series?.length" class="rs-badge rs-badge--blue">
+            {{ cdrResult.numeric_series.length }} 数值序列
+          </span>
+        </div>
+      </div>
+
+      <div class="cdr-type-row">
+        <input
+          v-model="cdrMsgType"
+          type="text"
+          class="rs-input rs-mono cdr-type-input"
+          placeholder="pkg/MsgName"
+        />
+        <button
+          type="button"
+          class="rs-btn rs-btn--primary cdr-run-btn"
+          :disabled="cdrRunning"
+          @click="runDynamicCdrDecode"
+        >
+          {{ cdrRunning ? '编解码中...' : '编码 CDR & 动态反射解码' }}
+        </button>
+      </div>
+
+      <div class="cdr-editors">
+        <label class="cdr-field">
+          <span class="cdr-field-label">.msg Schema 定义</span>
+          <textarea
+            v-model="cdrSchemaText"
+            class="cdr-textarea rs-mono"
+            rows="6"
+            spellcheck="false"
+          />
+        </label>
+        <label class="cdr-field">
+          <span class="cdr-field-label">示例 JSON 载荷</span>
+          <textarea
+            v-model="cdrPayloadText"
+            class="cdr-textarea rs-mono"
+            rows="6"
+            spellcheck="false"
+          />
+        </label>
+      </div>
+
+      <div v-if="cdrErrorMsg" class="cdr-error">{{ cdrErrorMsg }}</div>
+
+      <div v-if="cdrResult?.ok" class="cdr-output-stack">
+        <div v-if="cdrResult.cdr_hex" class="cdr-out-block">
+          <span class="cdr-field-label">CDR 字节流 Hex 预览 ({{ cdrResult.cdr_bytes ?? 0 }} bytes)</span>
+          <pre class="cdr-pre cdr-hex rs-mono">{{ cdrResult.cdr_hex }}</pre>
+        </div>
+
+        <div v-if="cdrDecodedJsonPretty" class="cdr-out-block">
+          <span class="cdr-field-label">动态反射解码 JSON 树</span>
+          <pre class="cdr-pre rs-mono">{{ cdrDecodedJsonPretty }}</pre>
+        </div>
+
+        <div v-if="cdrResult.numeric_series && cdrResult.numeric_series.length > 0" class="cdr-out-block">
+          <span class="cdr-field-label">提取的数值遥测序列</span>
+          <div class="cdr-series-grid rs-mono">
+            <div
+              v-for="pt in cdrResult.numeric_series"
+              :key="pt.path"
+              class="cdr-series-row"
+            >
+              <span class="cdr-series-path">{{ pt.path }}</span>
+              <span class="cdr-series-val">{{ pt.value.toFixed(4) }}</span>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -547,5 +706,124 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.cdr-type-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cdr-type-input {
+  flex: 1;
+  min-width: 120px;
+  height: 24px;
+  font-size: 10.5px;
+}
+
+.cdr-run-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.cdr-editors {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px;
+}
+
+.cdr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.cdr-field-label {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.cdr-textarea {
+  width: 100%;
+  min-height: 86px;
+  padding: 5px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 10px;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.cdr-error {
+  font-size: 10.5px;
+  color: var(--signal-danger);
+}
+
+.cdr-output-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cdr-out-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cdr-pre {
+  margin: 0;
+  padding: 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text-soft);
+  font-size: 10px;
+  line-height: 1.38;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+
+  &.cdr-hex {
+    color: var(--signal-blue);
+    max-height: 76px;
+  }
+}
+
+.cdr-series-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 10px;
+}
+
+.cdr-series-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cdr-series-path {
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cdr-series-val {
+  color: var(--signal-ok);
+  font-weight: 600;
+  flex-shrink: 0;
 }
 </style>

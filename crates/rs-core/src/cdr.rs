@@ -93,8 +93,21 @@ impl<'a> CdrReader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    pub fn read_i8(&mut self) -> Result<i8, String> {
+        Ok(self.take(1)?[0] as i8)
+    }
+
     pub fn read_bool(&mut self) -> Result<bool, String> {
         Ok(self.read_u8()? != 0)
+    }
+
+    pub fn read_i16(&mut self) -> Result<i16, String> {
+        self.align(2)?;
+        let b = self.take(2)?;
+        Ok(match self.endian {
+            Endian::Little => i16::from_le_bytes([b[0], b[1]]),
+            Endian::Big => i16::from_be_bytes([b[0], b[1]]),
+        })
     }
 
     pub fn read_u16(&mut self) -> Result<u16, String> {
@@ -121,6 +134,26 @@ impl<'a> CdrReader<'a> {
         Ok(match self.endian {
             Endian::Little => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             Endian::Big => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+        })
+    }
+
+    pub fn read_i64(&mut self) -> Result<i64, String> {
+        self.align(8)?;
+        let b = self.take(8)?;
+        let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        Ok(match self.endian {
+            Endian::Little => i64::from_le_bytes(arr),
+            Endian::Big => i64::from_be_bytes(arr),
+        })
+    }
+
+    pub fn read_u64(&mut self) -> Result<u64, String> {
+        self.align(8)?;
+        let b = self.take(8)?;
+        let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        Ok(match self.endian {
+            Endian::Little => u64::from_le_bytes(arr),
+            Endian::Big => u64::from_be_bytes(arr),
         })
     }
 
@@ -157,6 +190,26 @@ impl<'a> CdrReader<'a> {
         std::str::from_utf8(trimmed)
             .map(ToString::to_string)
             .map_err(|e| format!("invalid UTF-8 in CDR string: {e}"))
+    }
+
+    pub fn read_wstring(&mut self) -> Result<String, String> {
+        let byte_len = self.read_u32()? as usize;
+        if byte_len > MAX_SEQ_LEN || byte_len % 2 != 0 {
+            return Err(format!("invalid CDR wstring byte length {byte_len}"));
+        }
+        let raw = self.take(byte_len)?;
+        let mut units = Vec::with_capacity(byte_len / 2);
+        for chunk in raw.chunks_exact(2) {
+            let u = match self.endian {
+                Endian::Little => u16::from_le_bytes([chunk[0], chunk[1]]),
+                Endian::Big => u16::from_be_bytes([chunk[0], chunk[1]]),
+            };
+            units.push(u);
+        }
+        if units.last() == Some(&0) {
+            units.pop();
+        }
+        String::from_utf16(&units).map_err(|e| format!("invalid UTF-16 in CDR wstring: {e}"))
     }
 
     pub fn read_bytes_seq(&mut self) -> Result<Vec<u8>, String> {
@@ -248,8 +301,28 @@ impl CdrWriter {
         self.payload.push(v);
     }
 
+    pub fn write_i8(&mut self, v: i8) {
+        self.payload.push(v as u8);
+    }
+
     pub fn write_bool(&mut self, v: bool) {
         self.payload.push(if v { 1 } else { 0 });
+    }
+
+    pub fn write_i16(&mut self, v: i16) {
+        self.align(2);
+        match self.endian {
+            Endian::Little => self.payload.extend_from_slice(&v.to_le_bytes()),
+            Endian::Big => self.payload.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    pub fn write_u16(&mut self, v: u16) {
+        self.align(2);
+        match self.endian {
+            Endian::Little => self.payload.extend_from_slice(&v.to_le_bytes()),
+            Endian::Big => self.payload.extend_from_slice(&v.to_be_bytes()),
+        }
     }
 
     pub fn write_i32(&mut self, v: i32) {
@@ -262,6 +335,22 @@ impl CdrWriter {
 
     pub fn write_u32(&mut self, v: u32) {
         self.align(4);
+        match self.endian {
+            Endian::Little => self.payload.extend_from_slice(&v.to_le_bytes()),
+            Endian::Big => self.payload.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    pub fn write_i64(&mut self, v: i64) {
+        self.align(8);
+        match self.endian {
+            Endian::Little => self.payload.extend_from_slice(&v.to_le_bytes()),
+            Endian::Big => self.payload.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    pub fn write_u64(&mut self, v: u64) {
+        self.align(8);
         match self.endian {
             Endian::Little => self.payload.extend_from_slice(&v.to_le_bytes()),
             Endian::Big => self.payload.extend_from_slice(&v.to_be_bytes()),
@@ -288,6 +377,17 @@ impl CdrWriter {
         self.write_u32((s.len() + 1) as u32);
         self.payload.extend_from_slice(s.as_bytes());
         self.payload.push(0);
+    }
+
+    pub fn write_wstring(&mut self, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        self.write_u32((units.len() * 2) as u32);
+        for u in units {
+            match self.endian {
+                Endian::Little => self.payload.extend_from_slice(&u.to_le_bytes()),
+                Endian::Big => self.payload.extend_from_slice(&u.to_be_bytes()),
+            }
+        }
     }
 
     pub fn write_bytes_seq(&mut self, data: &[u8]) {

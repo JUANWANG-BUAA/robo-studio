@@ -1,13 +1,17 @@
 //! MCAP v0 time-travel replay adapter supporting both `simplecar-rs` recordings
 //! (with sibling KITTI `.bin` LiDAR & `.ppm` RGB24 files) and Foxglove JSON MCAP files.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use rs_core::cdr::{
     decode_compressed_image_cdr, decode_joint_state_cdr, decode_laserscan_cdr, decode_odometry_cdr,
     decode_pointcloud2_cdr, decode_tf_message_cdr,
+};
+use rs_core::cdr_dynamic::{
+    decode_cdr_dynamic, extract_numeric_series, parse_ros2_msg_schema, SchemaRegistry,
 };
 use rs_core::mcap_reader::{
     decode_foxglove_pointcloud_json, decode_foxglove_raw_image_json, read_kitti_lidar_bin,
@@ -17,8 +21,8 @@ use rs_core::slam::{PoseGraph, PoseGraphEdge, PoseGraphNode, PoseGraphStats};
 use rs_core::tf::{euler_zyx_deg_to_quat, quat_to_euler_zyx, TransformSe3};
 use rs_core::voxel::VoxelHashMap;
 use rs_core::wire::{
-    default_entities, JointStatesPayload, StudioMetrics, TelemetryTimelinePayload, TfBatchPayload,
-    TfTransformWire, TimelineMark, VIDEO_CODEC_JPEG,
+    default_entities, EntitySummary, JointStatesPayload, StudioMetrics, TelemetryTimelinePayload,
+    TfBatchPayload, TfTransformWire, TimelineMark, VIDEO_CODEC_JPEG,
 };
 
 use crate::traits::{AdapterEvent, DataSourceAdapter, TimelineCommand};
@@ -47,6 +51,14 @@ pub struct McapReplayAdapter {
     pose_edges: Vec<PoseGraphEdge>,
     latest_joint_states: Option<JointStatesPayload>,
     latest_compressed_img: Option<(u64, Vec<u8>)>,
+    /// Cached parsed ROS 2 `.msg` schema registries keyed by MCAP `channel_id`.
+    dynamic_schemas: HashMap<u16, Option<(String, SchemaRegistry)>>,
+    /// Latest decoded JSON summary for custom CDR topics not covered by the 6 fast paths.
+    latest_custom_decoded: BTreeMap<String, Value>,
+    custom_topic_schemas: BTreeMap<String, String>,
+    custom_numeric_series: BTreeMap<String, f64>,
+    custom_msg_counts: BTreeMap<String, u64>,
+    pending_custom_events: Vec<(u64, String, String, Value, Vec<(String, f64)>)>,
     cam_seq: u32,
     scan_count: u64,
     cam_count: u64,
@@ -103,6 +115,12 @@ impl McapReplayAdapter {
             pose_edges: Vec::new(),
             latest_joint_states: None,
             latest_compressed_img: None,
+            dynamic_schemas: HashMap::new(),
+            latest_custom_decoded: BTreeMap::new(),
+            custom_topic_schemas: BTreeMap::new(),
+            custom_numeric_series: BTreeMap::new(),
+            custom_msg_counts: BTreeMap::new(),
+            pending_custom_events: Vec::new(),
             cam_seq: 0,
             scan_count: 0,
             cam_count: 0,
@@ -131,6 +149,10 @@ impl McapReplayAdapter {
         self.pose_edges.clear();
         self.latest_joint_states = None;
         self.latest_compressed_img = None;
+        self.latest_custom_decoded.clear();
+        self.custom_numeric_series.clear();
+        self.custom_msg_counts.clear();
+        self.pending_custom_events.clear();
         self.scan_count = 0;
         self.cam_count = 0;
         self.tf_count = 0;
@@ -223,6 +245,17 @@ impl McapReplayAdapter {
             events.push(AdapterEvent::JointStates {
                 timestamp_ns: clamped,
                 payload: js,
+            });
+        }
+        for (ts_ns, topic, schema_name, decoded, numeric_series) in
+            self.pending_custom_events.drain(..)
+        {
+            events.push(AdapterEvent::CustomCdrDecoded {
+                timestamp_ns: ts_ns,
+                topic,
+                schema_name,
+                decoded,
+                numeric_series,
             });
         }
         events.push(AdapterEvent::TelemetryAndTimeline {
@@ -556,8 +589,50 @@ impl McapReplayAdapter {
                 self.cam_count += 1;
                 self.latest_compressed_img = Some((msg.log_time_ns, bytes));
             }
+        } else {
+            self.ingest_dynamic_cdr_message(msg);
         }
         (None, None)
+    }
+
+    fn ingest_dynamic_cdr_message(&mut self, msg: &McapMessage) {
+        let ch_id = msg.channel_id;
+        if !self.dynamic_schemas.contains_key(&ch_id) {
+            let parsed = self.rec.schema_for_channel(ch_id).and_then(|s| {
+                let text = std::str::from_utf8(&s.data).ok()?;
+                if text.trim().is_empty() {
+                    return None;
+                }
+                let reg = parse_ros2_msg_schema(&s.name, text).ok()?;
+                Some((s.name.clone(), reg))
+            });
+            self.dynamic_schemas.insert(ch_id, parsed);
+        }
+
+        let Some(Some((root_type, registry))) = self.dynamic_schemas.get(&ch_id) else {
+            return;
+        };
+        let Ok(decoded) = decode_cdr_dynamic(registry, root_type, &msg.data) else {
+            return;
+        };
+
+        let prefix = msg.topic.trim_start_matches('/').replace('/', ".");
+        let series = extract_numeric_series(&prefix, &decoded);
+        for (k, v) in &series {
+            self.custom_numeric_series.insert(k.clone(), *v);
+        }
+        *self.custom_msg_counts.entry(msg.topic.clone()).or_insert(0) += 1;
+        self.custom_topic_schemas
+            .insert(msg.topic.clone(), root_type.clone());
+        self.latest_custom_decoded
+            .insert(msg.topic.clone(), decoded.clone());
+        self.pending_custom_events.push((
+            msg.log_time_ns,
+            msg.topic.clone(),
+            root_type.clone(),
+            decoded,
+            series,
+        ));
     }
 
     fn maybe_push_pose_node(&mut self, ts_ns: u64) {
@@ -693,6 +768,17 @@ impl DataSourceAdapter for McapReplayAdapter {
                     payload: js,
                 });
             }
+            for (ts_ns, topic, schema_name, decoded, numeric_series) in
+                self.pending_custom_events.drain(..)
+            {
+                events.push(AdapterEvent::CustomCdrDecoded {
+                    timestamp_ns: ts_ns,
+                    topic,
+                    schema_name,
+                    decoded,
+                    numeric_series,
+                });
+            }
         }
         events.push(AdapterEvent::TelemetryAndTimeline {
             timestamp_ns: self.cursor_ns,
@@ -777,6 +863,14 @@ impl DataSourceAdapter for McapReplayAdapter {
                 _ => {}
             }
         }
+        for (topic, &count) in &self.custom_msg_counts {
+            entities.push(EntitySummary {
+                path: topic.clone(),
+                kind: "CustomCDR".to_string(),
+                rate_hz: 10.0,
+                count,
+            });
+        }
 
         TelemetryTimelinePayload {
             source_id: "mcap_replay".to_string(),
@@ -795,12 +889,82 @@ impl DataSourceAdapter for McapReplayAdapter {
     fn current_mcap_recording(&self) -> Option<&McapRecording> {
         Some(&self.rec)
     }
+
+    fn last_parse_info(&self) -> Option<Value> {
+        Some(json!({
+            "profile": self.rec.profile,
+            "library": self.rec.library,
+            "message_count": self.rec.messages.len(),
+            "topics": self.rec.topics(),
+            "custom_cdr_topics": self.latest_custom_decoded,
+            "custom_cdr_schemas": self.custom_topic_schemas,
+            "custom_numeric_series": self.custom_numeric_series,
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rs_core::cdr_dynamic::encode_cdr_dynamic;
     use rs_core::mcap_reader::discover_mcap_files;
+    use rs_core::mcap_writer::McapWriter;
+
+    #[test]
+    fn decodes_custom_ros2_cdr_messages_dynamically_in_mcap_replay() {
+        let schema_text = r#"
+std_msgs/Header header
+float64 battery_v
+float32[2] motor_temp_c
+string status
+"#;
+        let reg = parse_ros2_msg_schema("custom_msgs/msg/PowerDiag", schema_text).expect("schema");
+        let msg_val = json!({
+            "header": { "stamp": { "sec": 1700000100, "nanosec": 250000000 }, "frame_id": "base_link" },
+            "battery_v": 48.75,
+            "motor_temp_c": [41.5, 43.25],
+            "status": "OK"
+        });
+        let cdr_bytes =
+            encode_cdr_dynamic(&reg, "custom_msgs/msg/PowerDiag", &msg_val).expect("encode cdr");
+
+        let mut writer = McapWriter::new("ros2", "mcap-dynamic-cdr-test");
+        let s_id = writer.add_schema(
+            "custom_msgs/msg/PowerDiag",
+            "ros2msg",
+            schema_text.as_bytes(),
+        );
+        let c_id = writer.add_channel(s_id, "/robot/power_diag", "cdr", &BTreeMap::new());
+        writer.write_message(c_id, 0, 1_000_000_000, 1_000_000_000, &cdr_bytes);
+        writer.write_message(c_id, 1, 1_200_000_000, 1_200_000_000, &cdr_bytes);
+        let mcap_bytes = writer.finish();
+
+        let rec = McapRecording::from_bytes(&mcap_bytes).expect("parse mcap");
+        let mut adapter = McapReplayAdapter::from_recording(rec);
+        let evs = adapter.tick(0.05);
+
+        let custom_ev = evs.iter().find_map(|e| match e {
+            AdapterEvent::CustomCdrDecoded {
+                topic,
+                decoded,
+                numeric_series,
+                ..
+            } if topic == "/robot/power_diag" => Some((decoded, numeric_series)),
+            _ => None,
+        });
+        let (decoded, series) = custom_ev.expect("expected CustomCdrDecoded event");
+        assert_eq!(decoded["battery_v"], 48.75);
+        assert_eq!(decoded["status"], "OK");
+        assert!(series
+            .iter()
+            .any(|(k, v)| k == "robot.power_diag.battery_v" && (*v - 48.75).abs() < 1e-9));
+
+        let tel = adapter.telemetry();
+        assert!(tel
+            .entities
+            .iter()
+            .any(|e| e.path == "/robot/power_diag" && e.kind == "CustomCDR" && e.count >= 1));
+    }
 
     #[test]
     fn replays_and_seeks_real_simplecar_mcap() {

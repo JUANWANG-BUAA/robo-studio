@@ -78,6 +78,13 @@ pub enum AdapterEvent {
         reset: bool,
         splats: Vec<GaussianSplat>,
     },
+    CustomCdrDecoded {
+        timestamp_ns: u64,
+        topic: String,
+        schema_name: String,
+        decoded: serde_json::Value,
+        numeric_series: Vec<(String, f64)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -127,6 +134,22 @@ pub trait DataSourceAdapter: Send {
     /// Returns the underlying `McapRecording` if this adapter is backed by an MCAP file (for slicing).
     fn current_mcap_recording(&self) -> Option<&McapRecording> {
         None
+    }
+    /// Switches the runtime compressed video codec (`0 = jpeg`, `1 = h264_annexb`).
+    fn set_video_codec(&mut self, _codec: u8) -> Vec<AdapterEvent> {
+        Vec::new()
+    }
+    /// Returns the active compressed video codec (`0 = jpeg`, `1 = h264_annexb`).
+    fn video_codec(&self) -> u8 {
+        rs_core::wire::VIDEO_CODEC_JPEG
+    }
+    /// Reconfigures 3DGS Gaussian Splat density (`2400..=200000`) and returns chunked batch events.
+    fn set_splat_density(&mut self, _count: usize) -> Vec<AdapterEvent> {
+        Vec::new()
+    }
+    /// Returns the configured target 3DGS splat count for this adapter (0 if unsupported).
+    fn splat_target_count(&self) -> usize {
+        0
     }
 }
 

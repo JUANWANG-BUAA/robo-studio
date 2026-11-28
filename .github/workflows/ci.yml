@@ -1,0 +1,59 @@
+name: Cross-Platform CI (Ubuntu / macOS / Windows)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Frontend (Vue 3 + TypeScript + WebGL2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: studio-web/package-lock.json
+      - name: Install dependencies
+        working-directory: studio-web
+        run: npm ci
+      - name: Type-check
+        working-directory: studio-web
+        run: npm run type-check
+      - name: Production build
+        working-directory: studio-web
+        run: npm run build
+      - name: Upload built web bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-web-dist
+          path: studio-web/dist
+
+  rust-matrix:
+    name: Rust Single Binary (${{ matrix.os }})
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-web-dist
+          path: studio-web/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test (release)
+        run: cargo test --release
+      - name: Cargo build single binary (release)
+        run: cargo build --release --bin robostudio
+      - name: Verify binary size
+        shell: bash
+        run: |
+          BIN="target/release/robostudio"
+          if [ -f "target/release/robostudio.exe" ]; then BIN="target/release/robostudio.exe"; fi
+          ls -lh "$BIN"

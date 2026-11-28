@@ -6,10 +6,14 @@
 //! - `foxglove_ws`: Pure-std RFC 6455 client for `simplecar-rs` Foxglove WebSocket v1
 //! - `mcap_source`: O(log N) time-travel playback adapter for `.mcap` + sibling KITTI assets
 //! - `simplecar_http`: Pure-std HTTP/1.1 proxy client for `simplecar-rs` REST API
+//! - `dds_rtps`: Native pure-std OMG RTPS 2.3 / DDS UDP discovery & CDR listener
+//! - `ros1_bridge`: Native pure-std ROS 1 Master XML-RPC + TCPROS client
 
+pub mod dds_rtps;
 pub mod foxglove_ws;
 pub mod mcap_source;
 pub mod open_dataset;
+pub mod ros1_bridge;
 pub mod simplecar_http;
 pub mod slam_demo;
 pub mod traits;

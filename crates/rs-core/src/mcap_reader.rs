@@ -215,6 +215,12 @@ impl McapRecording {
         self.schemas.get(&ch.schema_id).map(|s| s.name.as_str())
     }
 
+    /// Returns the full `McapSchema` (name, encoding, raw schema bytes) for a given `channel_id`.
+    pub fn schema_for_channel(&self, channel_id: u16) -> Option<&McapSchema> {
+        let ch = self.channels.get(&channel_id)?;
+        self.schemas.get(&ch.schema_id)
+    }
+
     pub fn summary(&self, display_name: Option<String>) -> McapFileSummary {
         let path_str = self
             .path

@@ -327,9 +327,37 @@ mod tests {
         let handle = thread::spawn(move || {
             for _ in 0..3 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                                    let clen = hdr
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    if req_buf.len() >= pos + 4 + clen {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
                     let body = if req.starts_with("GET /@/*/router") {
                         r#"[{"key":"@/abc/router","value":{"zid":"abc","version":"1.0"}}]"#
                     } else if req.starts_with("GET /rt/**") {
@@ -343,6 +371,7 @@ mod tests {
                         body
                     );
                     let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
                 }
             }
         });

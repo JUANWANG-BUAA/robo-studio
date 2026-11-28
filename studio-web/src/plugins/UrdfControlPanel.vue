@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { studioStream } from '../sdk/binaryClient'
+import type { UrdfPresetId } from '../sdk/types'
 
 interface JointDef {
   name: string
@@ -38,10 +39,20 @@ const GRASP_DEMO_POSE: Record<string, number> = {
 }
 
 const urdfFileInputRef = ref<HTMLInputElement | null>(null)
+const meshFileInputRef = ref<HTMLInputElement | null>(null)
 const isDraggingUrdf = ref(false)
+const uploadingMesh = ref(false)
+const uploadedMeshUris = ref<Array<{ filename: string; packageUri: string; sizeBytes: number }>>([])
 const customUrdfInfo = ref<{ filename: string; robotName: string; links: number; joints: number } | null>(null)
 const statusMsg = ref('')
 const statusError = ref(false)
+
+const PRESET_OPTIONS: ReadonlyArray<{ id: Exclude<UrdfPresetId, 'custom'>; label: string; title: string }> = [
+  { id: 'so101_mesh', label: 'SO-101 STL', title: 'SO-101 Pro (STL 网格 CAD 模型)' },
+  { id: 'simplecar_mesh', label: 'SimpleCar STL', title: 'SimpleCar CAD (STL 网格模型)' },
+  { id: 'so101_arm', label: 'SO-101 基础', title: 'SO-101 6-DoF 几何体模型' },
+  { id: 'simplecar_mobile', label: 'SimpleCar 基础', title: 'SimpleCar 移动平台几何体模型' }
+]
 
 const sliderPositions = ref<Record<string, number>>({ ...ZERO_POSE })
 const draggingJoint = ref<string | null>(null)
@@ -62,15 +73,75 @@ function showStatus(msg: string, isErr = false): void {
   }, 2600)
 }
 
-function selectPreset(preset: 'so101_arm' | 'simplecar_mobile'): void {
+function selectPreset(preset: Exclude<UrdfPresetId, 'custom'>): void {
   studioStream.activeUrdfPreset.value = preset
   studioStream.activeUrdfXml.value = null
-  const label = preset === 'so101_arm' ? 'SO-101 6-DoF 机械臂' : 'SimpleCar 移动平台'
-  showStatus(`已切换 URDF 模型：${label}`)
+  const found = PRESET_OPTIONS.find((p) => p.id === preset)
+  showStatus(`已切换 URDF 模型：${found?.title ?? preset}`)
 }
 
 function triggerUrdfPicker(): void {
   urdfFileInputRef.value?.click()
+}
+
+function triggerMeshPicker(): void {
+  meshFileInputRef.value?.click()
+}
+
+async function handleMeshFiles(files: FileList | null): Promise<void> {
+  if (!files || files.length === 0) return
+  uploadingMesh.value = true
+  try {
+    let okCount = 0
+    for (const file of Array.from(files)) {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_')
+      const res = await studioStream.uploadUrdfAsset(file, `custom/meshes/${safeName}`)
+      if (res.ok && res.packageUri) {
+        okCount += 1
+        const existingIdx = uploadedMeshUris.value.findIndex((u) => u.packageUri === res.packageUri)
+        const entry = {
+          filename: safeName,
+          packageUri: res.packageUri,
+          sizeBytes: res.sizeBytes ?? file.size
+        }
+        if (existingIdx >= 0) {
+          const next = [...uploadedMeshUris.value]
+          next[existingIdx] = entry
+          uploadedMeshUris.value = next
+        } else {
+          uploadedMeshUris.value = [entry, ...uploadedMeshUris.value].slice(0, 12)
+        }
+      } else {
+        showStatus(res.error ?? `上传 ${file.name} 失败`, true)
+      }
+    }
+    if (okCount > 0) {
+      showStatus(`已上传 ${okCount} 个 3D 网格资产至 package://custom/meshes/`)
+    }
+  } finally {
+    uploadingMesh.value = false
+  }
+}
+
+function onMeshFileChange(evt: Event): void {
+  const input = evt.target as HTMLInputElement
+  void handleMeshFiles(input.files)
+  input.value = ''
+}
+
+async function copyPackageUri(uri: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(uri)
+    showStatus(`已复制 ${uri}`)
+  } catch {
+    showStatus(`URI: ${uri}`)
+  }
+}
+
+function formatMeshBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
 }
 
 async function loadUrdfFile(file: File | undefined): Promise<void> {
@@ -244,24 +315,58 @@ onBeforeUnmount(() => {
 
       <div class="preset-row">
         <button
+          v-for="opt in PRESET_OPTIONS"
+          :key="opt.id"
           type="button"
           class="preset-btn"
-          :class="{ 'is-active': activePreset === 'so101_arm' }"
-          @click="selectPreset('so101_arm')"
+          :class="{ 'is-active': activePreset === opt.id }"
+          :title="opt.title"
+          @click="selectPreset(opt.id)"
         >
-          SO-101 6-DoF 机械臂
-        </button>
-        <button
-          type="button"
-          class="preset-btn"
-          :class="{ 'is-active': activePreset === 'simplecar_mobile' }"
-          @click="selectPreset('simplecar_mobile')"
-        >
-          SimpleCar 移动平台
+          {{ opt.label }}
         </button>
         <span v-if="activePreset === 'custom'" class="rs-badge rs-badge--ok">
           CUSTOM URDF
         </span>
+      </div>
+
+      <div class="mesh-upload-bar">
+        <input
+          ref="meshFileInputRef"
+          type="file"
+          class="hidden-input"
+          accept=".stl,.glb,.gltf,.obj,.dae"
+          multiple
+          @change="onMeshFileChange"
+        />
+        <button
+          type="button"
+          class="rs-btn rs-btn--primary mesh-upload-btn"
+          :disabled="uploadingMesh"
+          @click="triggerMeshPicker"
+        >
+          {{ uploadingMesh ? '上传网格中...' : '上传网格 (.stl/.glb/.obj/.dae)' }}
+        </button>
+        <span class="rs-mono mesh-upload-hint">package://custom/meshes/</span>
+      </div>
+
+      <div v-if="uploadedMeshUris.length > 0" class="uploaded-mesh-list">
+        <div
+          v-for="item in uploadedMeshUris"
+          :key="item.packageUri"
+          class="uploaded-mesh-row rs-mono"
+        >
+          <span class="mesh-uri" :title="item.packageUri">{{ item.packageUri }}</span>
+          <span class="mesh-size">{{ formatMeshBytes(item.sizeBytes) }}</span>
+          <button
+            type="button"
+            class="rs-btn rs-btn--ghost mesh-copy-btn"
+            title="复制 package:// URI 到剪贴板"
+            @click="copyPackageUri(item.packageUri)"
+          >
+            复制
+          </button>
+        </div>
       </div>
 
       <div
@@ -448,8 +553,8 @@ onBeforeUnmount(() => {
 }
 
 .preset-btn {
-  height: 25px;
-  padding: 0 8px;
+  height: 24px;
+  padding: 0 7px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--line-strong);
   background: var(--panel);
@@ -469,6 +574,64 @@ onBeforeUnmount(() => {
     background: var(--surface-active);
     color: var(--text);
   }
+}
+
+.mesh-upload-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mesh-upload-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.mesh-upload-hint {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.uploaded-mesh-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.uploaded-mesh-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  min-width: 0;
+}
+
+.mesh-uri {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--signal-ok);
+}
+
+.mesh-size {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.mesh-copy-btn {
+  height: 18px;
+  padding: 0 5px;
+  font-size: 10px;
+  flex-shrink: 0;
 }
 
 .urdf-dropzone {

@@ -28,6 +28,7 @@ pub const MSG_GAUSSIAN_SPLAT_BATCH: u8 = 0x0A;
 pub const VOXEL_FLAG_RESET_MAP: u8 = 0x01;
 pub const SPLAT_FLAG_RESET: u8 = 0x01;
 pub const VIDEO_CODEC_JPEG: u8 = 0;
+pub const VIDEO_CODEC_H264_ANNEXB: u8 = 1;
 
 /// 14 × f32 LE (`56` bytes): `[cx, cy, cz, sx, sy, sz, qx, qy, qz, qw, r, g, b, opacity]`.
 pub type GaussianSplat = [f32; 14];
@@ -52,6 +53,7 @@ pub struct JointStatesPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct VlmDetection2D {
     pub id: u32,
     pub label: String,
@@ -61,6 +63,7 @@ pub struct VlmDetection2D {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct VlmBbox3D {
     pub id: u32,
     pub label: String,
@@ -73,6 +76,7 @@ pub struct VlmBbox3D {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct VlaActionStep {
     pub step: u32,
     pub x: f32,
@@ -85,6 +89,7 @@ pub struct VlaActionStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct VlaVlmOverlayPayload {
     pub prompt: String,
     pub policy_name: String,

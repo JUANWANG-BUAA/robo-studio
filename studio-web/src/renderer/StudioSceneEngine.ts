@@ -26,6 +26,9 @@ export interface ViewportStats {
   edlEnabled: boolean
   edlStrength: number
   cameraPreset: CameraPreset
+  splatCount: number
+  splatSortMs: number
+  splatCapacity: number
 }
 
 export interface StudioSceneEngineOptions {
@@ -868,6 +871,7 @@ export class StudioSceneEngine {
   }
 
   public getStats(): ViewportStats {
+    const splatStats = this.layers.gaussianSplats.getStats()
     return {
       fps: Math.round(this.smoothedFps),
       drawCalls: this.renderer.info.render.calls,
@@ -875,7 +879,10 @@ export class StudioSceneEngine {
       liveScanPoints: this.layers.voxelMap.getLiveScanPointCount(),
       edlEnabled: this.edlEnabled,
       edlStrength: this.edlPass.getStrength(),
-      cameraPreset: this.cameraPreset
+      cameraPreset: this.cameraPreset,
+      splatCount: splatStats.splatCount,
+      splatSortMs: splatStats.sortMs,
+      splatCapacity: splatStats.capacity
     }
   }
 

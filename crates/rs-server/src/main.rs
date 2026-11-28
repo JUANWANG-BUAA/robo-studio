@@ -31,6 +31,9 @@ fn print_usage() {
            --dataset-dir <DIR>           Directory containing open-source robotics datasets\n\
            --exports-dir <DIR>           Directory for exported episode slices (.mcap / .jsonl)\n\
            --plugins-dir <DIR>           Directory for persistent DIY plugin manifests (.json)\n\
+           --urdf-assets-dir <DIR>       Directory for uploaded URDF/mesh package:// assets\n\
+           --dds-domain <ID>             ROS 2 DDS domain ID for RTPS 2.3 discovery (default: 0)\n\
+           --ros1-master <URI>           ROS 1 Master XML-RPC URI (default: http://127.0.0.1:11311)\n\
            --source <ID>                 Initial source: slam_demo | open_dataset | foxglove_ws | mcap_replay | zenoh_ros2_dds\n\
            -h, --help                    Show this help message",
         env!("CARGO_PKG_VERSION")
@@ -59,6 +62,11 @@ fn main() {
     if let Ok(v) = env::var("ROBOSTUDIO_DATASET_DIR") {
         if !v.trim().is_empty() {
             cfg.dataset_dir = PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = env::var("ROS_MASTER_URI") {
+        if !v.trim().is_empty() {
+            cfg.ros1_master_uri = v;
         }
     }
 
@@ -132,6 +140,33 @@ fn main() {
                     cfg.plugins_dir = PathBuf::from(v);
                 } else {
                     eprintln!("error: --plugins-dir requires a value");
+                    process::exit(2);
+                }
+            }
+            "--urdf-assets-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.urdf_assets_dir = PathBuf::from(v);
+                } else {
+                    eprintln!("error: --urdf-assets-dir requires a value");
+                    process::exit(2);
+                }
+            }
+            "--dds-domain" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<u16>().ok()) {
+                    cfg.dds_domain_id = v;
+                } else {
+                    eprintln!("error: --dds-domain requires an integer domain ID");
+                    process::exit(2);
+                }
+            }
+            "--ros1-master" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.ros1_master_uri = v.clone();
+                } else {
+                    eprintln!("error: --ros1-master requires a value");
                     process::exit(2);
                 }
             }

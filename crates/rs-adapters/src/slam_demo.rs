@@ -12,6 +12,7 @@
 use std::f32::consts::PI as PI32;
 use std::f64::consts::PI;
 
+use rs_core::h264::encode_rgb24_to_h264_annexb;
 use rs_core::jpeg::encode_rgb24_to_jpeg;
 use rs_core::slam::{compute_ate_rpe, PoseGraph, PoseGraphEdge, PoseGraphNode, PoseGraphStats};
 use rs_core::store::ExtrinsicsConfig;
@@ -20,7 +21,7 @@ use rs_core::voxel::VoxelHashMap;
 use rs_core::wire::{
     default_entities, GaussianSplat, JointStatesPayload, NavGoal, StudioMetrics,
     TelemetryTimelinePayload, TfBatchPayload, TfTransformWire, TimelineMark, VlaActionStep,
-    VlaVlmOverlayPayload, VlmBbox3D, VlmDetection2D, VIDEO_CODEC_JPEG,
+    VlaVlmOverlayPayload, VlmBbox3D, VlmDetection2D, VIDEO_CODEC_H264_ANNEXB, VIDEO_CODEC_JPEG,
 };
 
 use crate::traits::{AdapterEvent, DataSourceAdapter, TimelineCommand};
@@ -32,6 +33,10 @@ const KEYFRAME_STRIDE: usize = 12; // 100 keyframes around the 60 s figure-8
 const LIDAR_HEIGHT_M: f32 = 0.85;
 const VOXEL_SIZE_M: f32 = 0.12;
 const INITIAL_CHUNK_SIZE: usize = 8192;
+pub const SPLAT_STREAM_CHUNK_SIZE: usize = 4000;
+pub const DEFAULT_SPLAT_COUNT: usize = 2400;
+pub const MIN_SPLAT_COUNT: usize = 2400;
+pub const MAX_SPLAT_COUNT: usize = 200_000;
 const CAM_W: usize = 320;
 const CAM_H: usize = 240;
 const SUB_CAM_W: usize = 240;
@@ -71,6 +76,8 @@ pub struct SlamDemoAdapter {
     boxes: Vec<SceneBox>,
     pregen_voxels: Vec<[f32; 4]>,
     pregen_splats: Vec<GaussianSplat>,
+    target_splat_count: usize,
+    video_codec: u8,
     streamed_voxel_cursor: usize,
     needs_map_reset: bool,
     needs_splats_emit: bool,
@@ -102,13 +109,15 @@ impl SlamDemoAdapter {
     pub fn new() -> Self {
         let boxes = build_campus_scene();
         let pregen_voxels = sample_campus_voxels(&boxes);
-        let pregen_splats = sample_campus_gaussian_splats(&boxes);
+        let pregen_splats = sample_campus_gaussian_splats_with_count(&boxes, DEFAULT_SPLAT_COUNT);
         let (trajectory, loop_closures, marks) = build_figure8_trajectory();
 
         Self {
             boxes,
             pregen_voxels,
             pregen_splats,
+            target_splat_count: DEFAULT_SPLAT_COUNT,
+            video_codec: VIDEO_CODEC_JPEG,
             streamed_voxel_cursor: 0,
             needs_map_reset: true,
             needs_splats_emit: true,
@@ -904,14 +913,10 @@ impl SlamDemoAdapter {
             });
         }
 
-        // Emit 3D Gaussian Splatting batch once on initial load / reset (~2,400 rich anisotropic splats)
+        // Emit 3D Gaussian Splatting batches in chunked 4,000-splat frames (reset=true on chunk 0)
         if self.needs_splats_emit && !self.pregen_splats.is_empty() {
             self.needs_splats_emit = false;
-            events.push(AdapterEvent::GaussianSplatBatch {
-                timestamp_ns: sample.ts_ns,
-                reset: true,
-                splats: self.pregen_splats.clone(),
-            });
+            self.push_chunked_splat_events(sample.ts_ns, &mut events);
         }
 
         // Articulated 6-DoF URDF Joint States (20Hz)
@@ -920,95 +925,9 @@ impl SlamDemoAdapter {
             payload: self.build_joint_states(&sample),
         });
 
-        // Multi-camera JPEG streams (~8-10Hz, always on first tick or seek) + legacy cam 0 RGB24
+        // Multi-camera JPEG or H.264 Annex-B streams (~8-10Hz, always on first tick or seek) + legacy cam 0 RGB24
         if !include_map_chunk || self.tick_counter == 1 || self.tick_counter % 2 == 0 {
-            self.cam_seq = self.cam_seq.wrapping_add(1);
-            self.cam_count += 1;
-
-            // cam_id=0: front_wide (320x240)
-            let front_rgb = self.render_synthetic_camera(&sample);
-            let front_jpeg = encode_rgb24_to_jpeg(CAM_W as u32, CAM_H as u32, &front_rgb, 72);
-            events.push(AdapterEvent::CompressedVideoFrame {
-                timestamp_ns: sample.ts_ns,
-                cam_id: 0,
-                codec: VIDEO_CODEC_JPEG,
-                raw_kb: ((CAM_W * CAM_H * 3) / 1024) as u16,
-                width: CAM_W as u32,
-                height: CAM_H as u32,
-                frame_seq: self.cam_seq,
-                data: front_jpeg,
-            });
-            events.push(AdapterEvent::CameraRgb24 {
-                timestamp_ns: sample.ts_ns,
-                width: CAM_W as u32,
-                height: CAM_H as u32,
-                frame_seq: self.cam_seq,
-                rgb24: front_rgb,
-            });
-
-            let sub_raw_kb = ((SUB_CAM_W * SUB_CAM_H * 3) / 1024) as u16;
-            // cam_id=1: wrist_left (240x180, left shoulder angled inward & slightly down)
-            let wl_rgb = self.render_perspective_camera(
-                &sample,
-                SUB_CAM_W,
-                SUB_CAM_H,
-                [0.32, 0.36, 0.14],
-                -0.38,
-                0.22,
-                180.0,
-                180.0,
-            );
-            let wl_jpeg =
-                encode_rgb24_to_jpeg(SUB_CAM_W as u32, SUB_CAM_H as u32, &wl_rgb, 70);
-            events.push(AdapterEvent::CompressedVideoFrame {
-                timestamp_ns: sample.ts_ns,
-                cam_id: 1,
-                codec: VIDEO_CODEC_JPEG,
-                raw_kb: sub_raw_kb,
-                width: SUB_CAM_W as u32,
-                height: SUB_CAM_H as u32,
-                frame_seq: self.cam_seq,
-                data: wl_jpeg,
-            });
-
-            // cam_id=2: wrist_right (240x180, right shoulder angled inward & slightly down)
-            let wr_rgb = self.render_perspective_camera(
-                &sample,
-                SUB_CAM_W,
-                SUB_CAM_H,
-                [0.32, -0.36, 0.14],
-                0.38,
-                0.22,
-                180.0,
-                180.0,
-            );
-            let wr_jpeg =
-                encode_rgb24_to_jpeg(SUB_CAM_W as u32, SUB_CAM_H as u32, &wr_rgb, 70);
-            events.push(AdapterEvent::CompressedVideoFrame {
-                timestamp_ns: sample.ts_ns,
-                cam_id: 2,
-                codec: VIDEO_CODEC_JPEG,
-                raw_kb: sub_raw_kb,
-                width: SUB_CAM_W as u32,
-                height: SUB_CAM_H as u32,
-                frame_seq: self.cam_seq,
-                data: wr_jpeg,
-            });
-
-            // cam_id=3: overhead_bev (240x180, true top-down bird's-eye view)
-            let bev_rgb = self.render_overhead_bev(&sample, SUB_CAM_W, SUB_CAM_H);
-            let bev_jpeg =
-                encode_rgb24_to_jpeg(SUB_CAM_W as u32, SUB_CAM_H as u32, &bev_rgb, 72);
-            events.push(AdapterEvent::CompressedVideoFrame {
-                timestamp_ns: sample.ts_ns,
-                cam_id: 3,
-                codec: VIDEO_CODEC_JPEG,
-                raw_kb: sub_raw_kb,
-                width: SUB_CAM_W as u32,
-                height: SUB_CAM_H as u32,
-                frame_seq: self.cam_seq,
-                data: bev_jpeg,
-            });
+            self.emit_camera_events(&sample, &mut events);
 
             // Live VLA/VLM overlay (~10Hz = every ~100ms, always on tick 1 or seek)
             self.vla_count += 1;
@@ -1024,6 +943,117 @@ impl SlamDemoAdapter {
         });
 
         events
+    }
+
+    fn push_chunked_splat_events(&self, timestamp_ns: u64, out: &mut Vec<AdapterEvent>) {
+        for (idx, chunk) in self.pregen_splats.chunks(SPLAT_STREAM_CHUNK_SIZE).enumerate() {
+            out.push(AdapterEvent::GaussianSplatBatch {
+                timestamp_ns,
+                reset: idx == 0,
+                splats: chunk.to_vec(),
+            });
+        }
+    }
+
+    fn encode_camera_frame(&self, rgb: &[u8], width: usize, height: usize, jpeg_q: u8) -> (u8, Vec<u8>) {
+        if self.video_codec == VIDEO_CODEC_H264_ANNEXB {
+            (
+                VIDEO_CODEC_H264_ANNEXB,
+                encode_rgb24_to_h264_annexb(rgb, width, height),
+            )
+        } else {
+            (
+                VIDEO_CODEC_JPEG,
+                encode_rgb24_to_jpeg(width as u32, height as u32, rgb, jpeg_q),
+            )
+        }
+    }
+
+    fn emit_camera_events(&mut self, sample: &TrajectorySample, events: &mut Vec<AdapterEvent>) {
+        self.cam_seq = self.cam_seq.wrapping_add(1);
+        self.cam_count += 1;
+
+        // cam_id=0: front_wide (320x240)
+        let front_rgb = self.render_synthetic_camera(sample);
+        let (codec, front_data) = self.encode_camera_frame(&front_rgb, CAM_W, CAM_H, 72);
+        events.push(AdapterEvent::CompressedVideoFrame {
+            timestamp_ns: sample.ts_ns,
+            cam_id: 0,
+            codec,
+            raw_kb: ((CAM_W * CAM_H * 3) / 1024) as u16,
+            width: CAM_W as u32,
+            height: CAM_H as u32,
+            frame_seq: self.cam_seq,
+            data: front_data,
+        });
+        events.push(AdapterEvent::CameraRgb24 {
+            timestamp_ns: sample.ts_ns,
+            width: CAM_W as u32,
+            height: CAM_H as u32,
+            frame_seq: self.cam_seq,
+            rgb24: front_rgb,
+        });
+
+        let sub_raw_kb = ((SUB_CAM_W * SUB_CAM_H * 3) / 1024) as u16;
+        // cam_id=1: wrist_left (240x180)
+        let wl_rgb = self.render_perspective_camera(
+            sample,
+            SUB_CAM_W,
+            SUB_CAM_H,
+            [0.32, 0.36, 0.14],
+            -0.38,
+            0.22,
+            180.0,
+            180.0,
+        );
+        let (codec, wl_data) = self.encode_camera_frame(&wl_rgb, SUB_CAM_W, SUB_CAM_H, 70);
+        events.push(AdapterEvent::CompressedVideoFrame {
+            timestamp_ns: sample.ts_ns,
+            cam_id: 1,
+            codec,
+            raw_kb: sub_raw_kb,
+            width: SUB_CAM_W as u32,
+            height: SUB_CAM_H as u32,
+            frame_seq: self.cam_seq,
+            data: wl_data,
+        });
+
+        // cam_id=2: wrist_right (240x180)
+        let wr_rgb = self.render_perspective_camera(
+            sample,
+            SUB_CAM_W,
+            SUB_CAM_H,
+            [0.32, -0.36, 0.14],
+            0.38,
+            0.22,
+            180.0,
+            180.0,
+        );
+        let (codec, wr_data) = self.encode_camera_frame(&wr_rgb, SUB_CAM_W, SUB_CAM_H, 70);
+        events.push(AdapterEvent::CompressedVideoFrame {
+            timestamp_ns: sample.ts_ns,
+            cam_id: 2,
+            codec,
+            raw_kb: sub_raw_kb,
+            width: SUB_CAM_W as u32,
+            height: SUB_CAM_H as u32,
+            frame_seq: self.cam_seq,
+            data: wr_data,
+        });
+
+        // cam_id=3: overhead_bev (240x180)
+        let bev_rgb = self.render_overhead_bev(sample, SUB_CAM_W, SUB_CAM_H);
+        let (codec, bev_data) = self.encode_camera_frame(&bev_rgb, SUB_CAM_W, SUB_CAM_H, 72);
+        events.push(AdapterEvent::CompressedVideoFrame {
+            timestamp_ns: sample.ts_ns,
+            cam_id: 3,
+            codec,
+            raw_kb: sub_raw_kb,
+            width: SUB_CAM_W as u32,
+            height: SUB_CAM_H as u32,
+            frame_seq: self.cam_seq,
+            data: bev_data,
+        });
     }
 }
 
@@ -1215,6 +1245,39 @@ impl DataSourceAdapter for SlamDemoAdapter {
                 payload: self.telemetry(),
             },
         ]
+    }
+
+    fn set_video_codec(&mut self, codec: u8) -> Vec<AdapterEvent> {
+        self.video_codec = if codec == VIDEO_CODEC_H264_ANNEXB {
+            VIDEO_CODEC_H264_ANNEXB
+        } else {
+            VIDEO_CODEC_JPEG
+        };
+        let idx = self.sample_idx_for_cursor();
+        let sample = self.trajectory[idx];
+        let mut events = Vec::with_capacity(5);
+        self.emit_camera_events(&sample, &mut events);
+        events
+    }
+
+    fn video_codec(&self) -> u8 {
+        self.video_codec
+    }
+
+    fn set_splat_density(&mut self, count: usize) -> Vec<AdapterEvent> {
+        let clamped = count.clamp(MIN_SPLAT_COUNT, MAX_SPLAT_COUNT);
+        self.target_splat_count = clamped;
+        self.pregen_splats = sample_campus_gaussian_splats_with_count(&self.boxes, clamped);
+        self.needs_splats_emit = false;
+        let idx = self.sample_idx_for_cursor();
+        let ts = self.trajectory[idx].ts_ns;
+        let mut events = Vec::new();
+        self.push_chunked_splat_events(ts, &mut events);
+        events
+    }
+
+    fn splat_target_count(&self) -> usize {
+        self.target_splat_count
     }
 }
 
@@ -1657,135 +1720,271 @@ fn sample_campus_voxels(boxes: &[SceneBox]) -> Vec<[f32; 4]> {
     voxels
 }
 
-/// Samples ~2,400 richly colored anisotropic 3D Gaussian Splats covering the campus buildings,
-/// greenery/trees, skybridge, central sculptures, and parked shuttles.
-fn sample_campus_gaussian_splats(boxes: &[SceneBox]) -> Vec<GaussianSplat> {
-    let mut splats = Vec::with_capacity(2600);
+#[inline]
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
 
-    // 1. Subtle courtyard ground discs (~225 flat anisotropic splats)
-    for gx_i in -7..=7 {
-        for gy_i in -7..=7 {
-            let x = gx_i as f32 * 3.0;
-            let y = gy_i as f32 * 3.0;
-            let checker = ((gx_i + gy_i) & 1) == 0;
-            let (r, g, b) = if checker {
-                (0.20, 0.25, 0.32)
+#[inline]
+fn hash_f32(seed: u32) -> f32 {
+    (hash_u32(seed) & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+/// Samples `target_count` (`2,400..=200,000`) spatially coherent anisotropic 3D Gaussian Splats
+/// covering campus buildings (brick/concrete/glass color gradients), tree canopies, street lamps,
+/// courtyard road markings, and UGV + robotic arm neighborhood landmarks.
+fn sample_campus_gaussian_splats_with_count(
+    boxes: &[SceneBox],
+    target_count: usize,
+) -> Vec<GaussianSplat> {
+    let target = target_count.clamp(MIN_SPLAT_COUNT, MAX_SPLAT_COUNT);
+    let mut splats = Vec::with_capacity(target);
+
+    // Budget proportions across coherent semantic layers:
+    // ~14% road markings & courtyard pavers, ~6% street lamps & UGV neighborhood, ~80% campus architecture & tree canopies
+    let ground_budget = (target * 14) / 100;
+    let lamp_ugv_budget = (target * 6) / 100;
+    let scene_budget = target.saturating_sub(ground_budget + lamp_ugv_budget);
+
+    // 1. Courtyard pavers + crisp road markings (lane dashes, crosswalk stripes, shuttle bay outlines)
+    let g_side = ((ground_budget as f32).sqrt().ceil() as usize).max(12);
+    let g_step = 44.0 / (g_side as f32);
+    let g_scale = (g_step * 0.62).clamp(0.14, 1.55);
+    'ground: for ix in 0..g_side {
+        let x = -22.0 + (ix as f32 + 0.5) * g_step;
+        for iy in 0..g_side {
+            if splats.len() >= ground_budget {
+                break 'ground;
+            }
+            let y = -22.0 + (iy as f32 + 0.5) * g_step;
+            let on_crosswalk = y.abs() < 2.2 && x.abs() > 1.8 && x.abs() < 4.5 && ((y * 2.5).floor() as i32 & 1 == 0);
+            let on_lane = (y.abs() - 9.8).abs() < 0.35 && ((x * 0.8).floor() as i32 & 1 == 0);
+            let on_bay = (y.abs() - 13.6).abs() < 1.2 && (x.abs() - 7.5).abs() < 4.8;
+            let checker = ((ix + iy) & 1) == 0;
+            let (r, g, b, op) = if on_crosswalk {
+                (0.88, 0.90, 0.92, 0.88)
+            } else if on_lane {
+                (0.92, 0.76, 0.24, 0.85)
+            } else if on_bay {
+                (0.28, 0.34, 0.44, 0.78)
+            } else if checker {
+                (0.20, 0.25, 0.32, 0.72)
             } else {
-                (0.26, 0.31, 0.39)
+                (0.26, 0.31, 0.39, 0.72)
             };
-            splats.push([x, y, 0.03, 1.55, 1.55, 0.06, 0.0, 0.0, 0.0, 1.0, r, g, b, 0.72]);
+            splats.push([x, y, 0.03, g_scale, g_scale, 0.05, 0.0, 0.0, 0.0, 1.0, r, g, b, op]);
         }
     }
 
-    // 2. Anisotropic surface & volumetric splats for every architectural SceneBox
-    for (bi, b) in boxes.iter().enumerate() {
+    // 2. Courtyard Street Lamps (posts + warm glowing globes) & UGV + SO-101 Arm Neighborhood
+    let lamp_coords = [
+        (-13.5f32, -8.5f32),
+        (-13.5, 8.5),
+        (13.5, -8.5),
+        (13.5, 8.5),
+        (-4.8, -11.5),
+        (4.8, -11.5),
+        (-4.8, 11.5),
+        (4.8, 11.5),
+    ];
+    let per_lamp = (lamp_ugv_budget / 2 / lamp_coords.len()).max(6);
+    for (li, &(lx, ly)) in lamp_coords.iter().enumerate() {
+        let post_n = (per_lamp * 2) / 3;
+        let globe_n = per_lamp.saturating_sub(post_n).max(2);
+        let post_s = (3.6 / (post_n as f32)).clamp(0.08, 0.38);
+        for k in 0..post_n {
+            let z = 0.15 + (k as f32 + 0.5) * (3.6 / post_n as f32);
+            splats.push([lx, ly, z, 0.09, 0.09, post_s, 0.0, 0.0, 0.0, 1.0, 0.32, 0.36, 0.42, 0.92]);
+        }
+        for k in 0..globe_n {
+            let h = (li * 997 + k * 37) as u32;
+            let a = hash_f32(h) * std::f32::consts::TAU;
+            let r_off = hash_f32(h + 1) * 0.22;
+            let z_off = (hash_f32(h + 2) - 0.5) * 0.22;
+            splats.push([
+                lx + r_off * a.cos(),
+                ly + r_off * a.sin(),
+                3.85 + z_off,
+                0.24,
+                0.24,
+                0.22,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.00,
+                0.86,
+                0.56,
+                0.90,
+            ]);
+        }
+    }
+    // UGV + SO-101 arm staging pad & neighborhood detail around origin `(0, 0)`
+    let ugv_remaining = (ground_budget + lamp_ugv_budget).saturating_sub(splats.len());
+    for k in 0..ugv_remaining {
+        let h = (0x5010_0000u32).wrapping_add((k as u32).wrapping_mul(17));
+        let u = hash_f32(h);
+        let v = hash_f32(h + 1);
+        let w = hash_f32(h + 2);
+        let x = (u - 0.5) * 1.4;
+        let y = (v - 0.5) * 0.9;
+        let z = 0.14 + w * 0.95;
+        let is_arm = z > 0.48 && x.abs() < 0.38 && y.abs() < 0.35;
+        let (r, g, b, sx, sy, sz) = if is_arm {
+            (0.95, 0.56, 0.18, 0.07, 0.07, 0.07)
+        } else {
+            (0.22, 0.62, 0.92, 0.11, 0.09, 0.08)
+        };
+        splats.push([x, y, z, sx, sy, sz, 0.0, 0.0, 0.0, 1.0, r, g, b, 0.88]);
+    }
+
+    // 3. Proportional high-detail sampling of every architectural SceneBox & tree canopy
+    let mut areas = Vec::with_capacity(boxes.len());
+    let mut total_area = 0.0f32;
+    for b in boxes {
         let dx = (b.max[0] - b.min[0]).max(0.2);
         let dy = (b.max[1] - b.min[1]).max(0.2);
         let dz = (b.max[2] - b.min[2]).max(0.2);
+        let area = 2.0 * (dx * dy + dx * dz + dy * dz);
+        areas.push((dx, dy, dz, area));
+        total_area += area;
+    }
+    let inv_total_area = 1.0 / total_area.max(1.0);
+
+    for (bi, b) in boxes.iter().enumerate() {
+        let (dx, dy, dz, area) = areas[bi];
+        let box_budget = ((scene_budget as f32) * (area * inv_total_area)).round() as usize;
+        if box_budget == 0 {
+            continue;
+        }
 
         let base_r = (b.color[0] as f32) / 255.0;
         let base_g = (b.color[1] as f32) / 255.0;
         let base_b = (b.color[2] as f32) / 255.0;
-
-        // Pick density proportional to surface area, targeting ~2,400 total splats across the campus
-        let area = 2.0 * (dx * dy + dx * dz + dy * dz);
-        let spacing = if area > 300.0 {
-            2.35
-        } else if area > 80.0 {
-            1.45
-        } else if area > 20.0 {
-            0.85
-        } else {
-            0.55
-        };
-
-        let nx = ((dx / spacing).ceil() as usize).clamp(1, 14);
-        let ny = ((dy / spacing).ceil() as usize).clamp(1, 14);
-        let nz = ((dz / spacing).ceil() as usize).clamp(1, 7);
-
-        let sx_face = (dx / nx as f32) * 0.62;
-        let sy_face = (dy / ny as f32) * 0.62;
-        let sz_face = (dz / nz as f32) * 0.62;
         let is_foliage = b.color[1] > b.color[0].saturating_add(30) && b.color[1] > b.color[2];
 
-        // -Y and +Y faces
-        for ix in 0..nx {
-            let x = b.min[0] + (ix as f32 + 0.5) * (dx / nx as f32);
-            for iz in 0..nz {
-                let z = b.min[2] + (iz as f32 + 0.5) * (dz / nz as f32);
-                let glass = b.windowed && (iz % 2 == 0) && (ix % 2 == 1);
-                let (r, g, bl) = if glass {
-                    (0.26, 0.54, 0.78)
-                } else if is_foliage {
-                    let jitter = (((bi + ix * 7 + iz * 13) % 7) as f32 - 3.0) * 0.03;
-                    ((base_r + jitter).clamp(0.1, 0.9), (base_g + jitter).clamp(0.2, 0.95), base_b)
-                } else {
-                    (base_r, base_g, base_b)
-                };
-                let thick = if is_foliage { sy_face } else { (sy_face * 0.35).clamp(0.12, 0.45) };
-                splats.push([x, b.min[1], z, sx_face, thick, sz_face, 0.0, 0.0, 0.0, 1.0, r, g, bl, 0.88]);
-                splats.push([x, b.max[1], z, sx_face, thick, sz_face, 0.0, 0.0, 0.0, 1.0, r * 0.95, g * 0.96, bl * 1.02, 0.88]);
-            }
-        }
+        // Scale Gaussian ellipsoid size inversely with sqrt(density) for smooth surface coverage
+        let cell_area = area / (box_budget as f32);
+        let radius = (cell_area.sqrt() * 0.66).clamp(0.06, 1.45);
+        let thin = if is_foliage {
+            radius * 0.90
+        } else {
+            (radius * 0.34).clamp(0.04, 0.38)
+        };
 
-        // -X and +X faces
-        for iy in 0..ny {
-            let y = b.min[1] + (iy as f32 + 0.5) * (dy / ny as f32);
-            for iz in 0..nz {
-                let z = b.min[2] + (iz as f32 + 0.5) * (dz / nz as f32);
-                let glass = b.windowed && (iz % 2 == 0) && (iy % 2 == 1);
-                let (r, g, bl) = if glass {
-                    (0.28, 0.58, 0.82)
-                } else {
-                    (base_r * 0.92, base_g * 0.94, base_b * 0.98)
-                };
-                let thick = if is_foliage { sx_face } else { (sx_face * 0.35).clamp(0.12, 0.45) };
-                splats.push([b.min[0], y, z, thick, sy_face, sz_face, 0.0, 0.0, 0.0, 1.0, r, g, bl, 0.86]);
-                splats.push([b.max[0], y, z, thick, sy_face, sz_face, 0.0, 0.0, 0.0, 1.0, r * 1.04, g * 1.03, bl, 0.86]);
-            }
-        }
+        let area_xy = dx * dy;
+        let area_xz = dx * dz;
+        let w_roof = area_xy / area;
+        let w_y_faces = (2.0 * area_xz) / area;
 
-        // Roof (+Z) cap splats
-        let rnx = (nx / 2).max(1);
-        let rny = (ny / 2).max(1);
-        let rsx = (dx / rnx as f32) * 0.65;
-        let rsy = (dy / rny as f32) * 0.65;
-        for ix in 0..rnx {
-            let x = b.min[0] + (ix as f32 + 0.5) * (dx / rnx as f32);
-            for iy in 0..rny {
-                let y = b.min[1] + (iy as f32 + 0.5) * (dy / rny as f32);
-                splats.push([
-                    x,
-                    y,
+        for k in 0..box_budget {
+            if splats.len() >= target {
+                break;
+            }
+            let seed = ((bi as u32).wrapping_mul(1_000_003))
+                .wrapping_add((k as u32).wrapping_mul(265_443_5761u32));
+            let face_pick = hash_f32(seed);
+            let u = hash_f32(seed.wrapping_add(1));
+            let v = hash_f32(seed.wrapping_add(2));
+            let jitter = (hash_f32(seed.wrapping_add(3)) - 0.5) * 0.10;
+
+            let (x, y, z, sx, sy, sz, shade) = if is_foliage {
+                // Volumetric organic tree canopy cluster
+                let w = hash_f32(seed.wrapping_add(4));
+                (
+                    b.min[0] + u * dx,
+                    b.min[1] + v * dy,
+                    b.min[2] + w * dz,
+                    radius,
+                    radius,
+                    radius * 0.85,
+                    0.82 + 0.32 * w,
+                )
+            } else if face_pick < w_roof {
+                // Roof (+Z)
+                (
+                    b.min[0] + u * dx,
+                    b.min[1] + v * dy,
                     b.max[2],
-                    rsx,
-                    rsy,
-                    0.22,
-                    0.0,
-                    0.0,
-                    0.0,
-                    1.0,
-                    (base_r * 1.08).min(1.0),
-                    (base_g * 1.08).min(1.0),
-                    (base_b * 1.08).min(1.0),
-                    0.90,
-                ]);
-            }
+                    radius,
+                    radius,
+                    thin,
+                    1.08,
+                )
+            } else if face_pick < w_roof + w_y_faces {
+                // -Y or +Y facade
+                let pos_side = face_pick >= w_roof + w_y_faces * 0.5;
+                (
+                    b.min[0] + u * dx,
+                    if pos_side { b.max[1] } else { b.min[1] },
+                    b.min[2] + v * dz,
+                    radius,
+                    thin,
+                    radius,
+                    if pos_side { 0.96 } else { 0.88 },
+                )
+            } else {
+                // -X or +X facade
+                let pos_side = (seed & 1) == 0;
+                (
+                    if pos_side { b.max[0] } else { b.min[0] },
+                    b.min[1] + u * dy,
+                    b.min[2] + v * dz,
+                    thin,
+                    radius,
+                    radius,
+                    if pos_side { 1.03 } else { 0.91 },
+                )
+            };
+
+            let z_frac = ((z - b.min[2]) / dz).clamp(0.0, 1.0);
+            let is_window = b.windowed
+                && z < b.max[2] - 0.25
+                && ((z % 3.2) > 0.55)
+                && ((z % 3.2) < 2.65)
+                && (((x + y).rem_euclid(2.2)) > 0.35);
+
+            let (r, g, bl) = if is_window {
+                // Sky-reflecting architectural curtain-wall glass gradient
+                (
+                    (0.22 + 0.14 * z_frac + jitter * 0.4).clamp(0.05, 1.0),
+                    (0.46 + 0.18 * z_frac + jitter * 0.4).clamp(0.05, 1.0),
+                    (0.72 + 0.16 * z_frac + jitter * 0.4).clamp(0.05, 1.0),
+                )
+            } else if is_foliage {
+                (
+                    (base_r * shade + jitter).clamp(0.08, 0.92),
+                    (base_g * shade + jitter).clamp(0.18, 0.96),
+                    (base_b * shade + jitter * 0.5).clamp(0.08, 0.85),
+                )
+            } else {
+                // Subtle warm-brick / architectural concrete vertical gradient
+                let warm_base = if b.windowed && z_frac < 0.28 { 0.06 } else { 0.0 };
+                (
+                    (base_r * (0.86 + 0.22 * z_frac) * shade + warm_base + jitter * 0.5).clamp(0.05, 1.0),
+                    (base_g * (0.86 + 0.20 * z_frac) * shade + jitter * 0.5).clamp(0.05, 1.0),
+                    (base_b * (0.88 + 0.18 * z_frac) * shade - warm_base * 0.4 + jitter * 0.5).clamp(0.05, 1.0),
+                )
+            };
+            splats.push([x, y, z, sx, sy, sz, 0.0, 0.0, 0.0, 1.0, r, g, bl, 0.88]);
         }
     }
 
-    // Cap cleanly around ~2,400 splats if scene sampling overshoots
-    if splats.len() > 2600 {
-        let stride = (splats.len() as f32) / 2400.0;
-        let mut thinned = Vec::with_capacity(2400);
-        for i in 0..2400 {
-            let idx = ((i as f32) * stride) as usize;
-            if let Some(&s) = splats.get(idx) {
-                thinned.push(s);
-            }
-        }
-        return thinned;
+    // Top off any rounding remainder smoothly on courtyard facades/ground so len == target exactly
+    let mut fill_idx = 0u32;
+    while splats.len() < target {
+        let seed = 0x9E37_79B9u32.wrapping_add(fill_idx.wrapping_mul(16_645_25));
+        let x = (hash_f32(seed) - 0.5) * 40.0;
+        let y = (hash_f32(seed + 1) - 0.5) * 40.0;
+        splats.push([x, y, 0.04, 0.28, 0.28, 0.05, 0.0, 0.0, 0.0, 1.0, 0.24, 0.30, 0.38, 0.72]);
+        fill_idx = fill_idx.wrapping_add(1);
     }
+    splats.truncate(target);
     splats
 }
 

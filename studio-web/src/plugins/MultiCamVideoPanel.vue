@@ -29,8 +29,15 @@ const CAMERAS: ReadonlyArray<CamMeta> = [
   { camId: 3, label: '鸟瞰 BEV', shortLabel: 'CAM3 鸟瞰', topic: '/camera/bev' }
 ]
 
-const webCodecsSupported = typeof window !== 'undefined' && 'VideoDecoder' in window
+const webCodecsSupported =
+  typeof window !== 'undefined' &&
+  typeof VideoDecoder !== 'undefined' &&
+  typeof EncodedVideoChunk !== 'undefined'
+
 const soloCamId = ref<number | null>(null)
+const selectedCodec = ref<'jpeg' | 'h264'>('jpeg')
+const switchingCodec = ref(false)
+const h264DecodeErrors = ref(0)
 const canvasMap = new Map<number, HTMLCanvasElement>()
 
 function createEmptyStats(): Record<number, CamStats> {
@@ -49,6 +56,9 @@ const frameCountsInSec: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0 }
 const bytesInSec: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0 }
 const decodingBusy: Record<number, boolean> = { 0: false, 1: false, 2: false, 3: false }
 const pendingFrames: Record<number, CompressedVideoFrame | null> = { 0: null, 1: null, 2: null, 3: null }
+
+// Per-camera hardware WebCodecs VideoDecoder instances (Annex-B H.264)
+const h264Decoders = new Map<number, VideoDecoder>()
 
 let unsubVideo: (() => void) | null = null
 let metricsTimer: number | null = null
@@ -70,6 +80,131 @@ function codecLabel(codec: 0 | 1 | 2): string {
 
 function toggleSolo(camId: number): void {
   soloCamId.value = soloCamId.value === camId ? null : camId
+}
+
+const hasActiveH264Stream = computed(() => {
+  return CAMERAS.some((c) => {
+    const st = camStats.value[c.camId]
+    return st && st.hasFrame && st.codec === 1
+  })
+})
+
+const isH264HwActive = computed(() => {
+  return webCodecsSupported && (hasActiveH264Stream.value || selectedCodec.value === 'h264')
+})
+
+const decodePathBadgeText = computed(() => {
+  if (isH264HwActive.value) return 'WebCodecs H.264 HW'
+  return 'JPEG Bitmap'
+})
+
+async function switchStreamCodec(codec: 'jpeg' | 'h264'): Promise<void> {
+  if (switchingCodec.value) return
+  if (codec === 'h264' && !webCodecsSupported) {
+    return
+  }
+  switchingCodec.value = true
+  selectedCodec.value = codec
+  try {
+    if (codec === 'jpeg') {
+      closeAllH264Decoders()
+    }
+    await studioStream.setVideoCodec(codec)
+  } finally {
+    switchingCodec.value = false
+  }
+}
+
+function closeH264Decoder(camId: number): void {
+  const dec = h264Decoders.get(camId)
+  h264Decoders.delete(camId)
+  if (dec && dec.state !== 'closed') {
+    try {
+      dec.close()
+    } catch {
+      // Ignore close errors
+    }
+  }
+}
+
+function closeAllH264Decoders(): void {
+  for (const camId of Array.from(h264Decoders.keys())) {
+    closeH264Decoder(camId)
+  }
+}
+
+function ensureH264Decoder(camId: number): VideoDecoder | null {
+  if (!webCodecsSupported || unmounted) return null
+  const existing = h264Decoders.get(camId)
+  if (existing && existing.state === 'configured') {
+    return existing
+  }
+  if (existing) {
+    closeH264Decoder(camId)
+  }
+
+  try {
+    const decoder = new VideoDecoder({
+      output: (videoFrame: VideoFrame) => {
+        try {
+          if (unmounted) return
+          const canvas = canvasMap.get(camId)
+          if (!canvas) return
+          const targetW = videoFrame.displayWidth > 0 ? videoFrame.displayWidth : canvas.width
+          const targetH = videoFrame.displayHeight > 0 ? videoFrame.displayHeight : canvas.height
+          if (targetW > 0 && targetH > 0 && (canvas.width !== targetW || canvas.height !== targetH)) {
+            canvas.width = targetW
+            canvas.height = targetH
+          }
+          const ctx = canvas.getContext('2d')
+          if (ctx) {
+            ctx.drawImage(videoFrame, 0, 0, canvas.width, canvas.height)
+          }
+        } finally {
+          // Always close immediately to prevent GPU memory leaks
+          videoFrame.close()
+        }
+      },
+      error: (err: DOMException) => {
+        h264DecodeErrors.value += 1
+        console.warn(`[MultiCam] WebCodecs H.264 decoder error on CAM${camId}:`, err)
+        closeH264Decoder(camId)
+      }
+    })
+
+    // Omit description so WebCodecs consumes Annex-B start codes (00 00 00 01) directly
+    decoder.configure({
+      codec: 'avc1.42001e',
+      optimizeForLatency: true
+    })
+    h264Decoders.set(camId, decoder)
+    return decoder
+  } catch (err) {
+    h264DecodeErrors.value += 1
+    console.warn(`[MultiCam] Failed to configure WebCodecs VideoDecoder for CAM${camId}:`, err)
+    closeH264Decoder(camId)
+    return null
+  }
+}
+
+function decodeH264AnnexB(frame: CompressedVideoFrame): void {
+  const decoder = ensureH264Decoder(frame.camId)
+  if (!decoder || decoder.state !== 'configured') return
+  // Drop stale frames if decoder queue builds up under heavy load
+  if (decoder.decodeQueueSize > 4) return
+
+  try {
+    const chunk = new EncodedVideoChunk({
+      type: 'key',
+      timestamp: Math.max(0, Math.round(frame.timestampNs / 1000)),
+      data: frame.data
+    })
+    decoder.decode(chunk)
+  } catch (err) {
+    h264DecodeErrors.value += 1
+    console.warn(`[MultiCam] H.264 chunk decode failed on CAM${frame.camId}:`, err)
+    closeH264Decoder(frame.camId)
+  }
 }
 
 const aggregateRatio = computed(() => {
@@ -98,6 +233,13 @@ const totalBandwidthLabel = computed(() => {
 
 async function decodeAndDraw(frame: CompressedVideoFrame): Promise<void> {
   const camId = frame.camId
+  if (frame.codec === 1) {
+    if (frame.data.byteLength > 0) {
+      decodeH264AnnexB(frame)
+    }
+    return
+  }
+
   if (decodingBusy[camId]) {
     pendingFrames[camId] = frame
     return
@@ -109,6 +251,14 @@ async function decodeAndDraw(frame: CompressedVideoFrame): Promise<void> {
     while (current && !unmounted) {
       const target = current
       pendingFrames[camId] = null
+
+      if (target.codec === 1) {
+        if (target.data.byteLength > 0) {
+          decodeH264AnnexB(target)
+        }
+        current = pendingFrames[camId]
+        continue
+      }
 
       const canvas = canvasMap.get(camId)
       if (canvas && target.data.byteLength > 0 && (target.codec === 0 || target.codec === 2)) {
@@ -148,6 +298,12 @@ async function decodeAndDraw(frame: CompressedVideoFrame): Promise<void> {
 function handleCompressedFrame(frame: CompressedVideoFrame): void {
   const camId = frame.camId
   if (!(camId in frameCountsInSec)) return
+
+  if (frame.codec === 1 && selectedCodec.value !== 'h264') {
+    selectedCodec.value = 'h264'
+  } else if (frame.codec === 0 && selectedCodec.value !== 'jpeg' && !switchingCodec.value) {
+    selectedCodec.value = 'jpeg'
+  }
 
   frameCountsInSec[camId] += 1
   bytesInSec[camId] += frame.data.byteLength
@@ -215,6 +371,7 @@ onBeforeUnmount(() => {
     window.clearInterval(metricsTimer)
     metricsTimer = null
   }
+  closeAllH264Decoders()
   canvasMap.clear()
 })
 </script>
@@ -224,25 +381,56 @@ onBeforeUnmount(() => {
     <!-- Top Status & Bandwidth Strip -->
     <header class="multicam-head">
       <div class="head-left">
-        <span class="rs-section-label">多视角压缩视频流 (0x08)</span>
+        <span class="rs-section-label">多视角视频流 (0x08)</span>
         <span
           class="rs-badge"
-          :class="webCodecsSupported ? 'rs-badge--ok' : 'rs-badge--warn'"
-          :title="webCodecsSupported ? '浏览器支持硬件加速 WebCodecs VideoDecoder API' : '回退至 createImageBitmap 异步解码'"
+          :class="isH264HwActive ? 'rs-badge--ok' : 'rs-badge--blue'"
+          :title="
+            isH264HwActive
+              ? '硬件加速 WebCodecs VideoDecoder (H.264 Annex-B)'
+              : '异步 createImageBitmap JPEG 解码路径'
+          "
         >
-          {{ webCodecsSupported ? 'WebCodecs Ready' : 'Bitmap Decode' }}
+          {{ decodePathBadgeText }}
         </span>
+
+        <!-- Compact Codec Switcher (JPEG / H.264 HW) -->
+        <div class="codec-switch" role="group" aria-label="视频编解码切换">
+          <button
+            type="button"
+            class="codec-btn"
+            :class="{ 'is-active': selectedCodec === 'jpeg' }"
+            :disabled="switchingCodec"
+            @click="switchStreamCodec('jpeg')"
+          >
+            JPEG
+          </button>
+          <button
+            type="button"
+            class="codec-btn"
+            :class="{ 'is-active': selectedCodec === 'h264' }"
+            :disabled="switchingCodec || !webCodecsSupported"
+            :title="
+              webCodecsSupported
+                ? '切换至硬件加速 H.264 Annex-B (WebCodecs VideoDecoder)'
+                : '当前浏览器不支持 WebCodecs VideoDecoder'
+            "
+            @click="switchStreamCodec('h264')"
+          >
+            H.264 HW
+          </button>
+        </div>
       </div>
 
       <div class="head-right rs-mono">
         <span class="bw-chip" title="四路压缩视频实时总带宽">
-          总带宽 <strong>{{ totalBandwidthLabel }}</strong>
+          <strong>{{ totalBandwidthLabel }}</strong>
         </span>
         <span v-if="aggregateRatio > 0" class="rs-badge rs-badge--blue">
-          {{ aggregateRatio.toFixed(1) }}× 压缩
+          {{ aggregateRatio.toFixed(1) }}×
         </span>
         <span class="rs-badge">
-          {{ activeCameraCount }}/4 通道
+          {{ activeCameraCount }}/4
         </span>
         <button
           v-if="soloCamId !== null"
@@ -268,18 +456,20 @@ onBeforeUnmount(() => {
         @click="toggleSolo(cam.camId)"
       >
         <div class="tile-top">
-          <div class="tile-title-group">
+          <div class="tile-title-group" :title="cam.label">
             <span
               class="rs-status-dot"
               :class="camStats[cam.camId]?.hasFrame ? 'is-ok-static' : ''"
             />
-            <span class="tile-title">{{ cam.label }}</span>
+            <span class="tile-title">
+              {{ soloCamId === cam.camId ? cam.label : cam.shortLabel }}
+            </span>
           </div>
           <div class="tile-badges rs-mono">
-            <span class="rs-badge rs-badge--ok">
-              {{ camStats[cam.camId]?.fps ?? 0 }} FPS
+            <span class="tile-fps-chip">
+              {{ camStats[cam.camId]?.fps ?? 0 }}fps
             </span>
-            <span class="rs-badge">
+            <span v-if="soloCamId === cam.camId" class="rs-badge">
               {{ codecLabel(camStats[cam.camId]?.codec ?? 0) }}
             </span>
             <button
@@ -302,7 +492,7 @@ onBeforeUnmount(() => {
           />
           <div v-if="!camStats[cam.camId]?.hasFrame" class="tile-empty">
             <span class="rs-mono empty-id">CAM {{ cam.camId }}</span>
-            <span>等待 0x08 压缩视频帧 ({{ cam.topic }})</span>
+            <span>等待 0x08 视频帧 ({{ cam.topic }})</span>
           </div>
         </div>
 
@@ -310,9 +500,12 @@ onBeforeUnmount(() => {
           <span class="foot-metric">
             {{
               camStats[cam.camId]?.hasFrame
-                ? `${camStats[cam.camId].compressedKb.toFixed(1)} KB / ${camStats[cam.camId].rawKb} KB`
-                : '-- KB / -- KB'
+                ? `${camStats[cam.camId].compressedKb.toFixed(1)} KB`
+                : '-- KB'
             }}
+          </span>
+          <span class="foot-codec">
+            {{ codecLabel(camStats[cam.camId]?.codec ?? 0) }}
           </span>
           <span
             v-if="camStats[cam.camId]?.ratio > 0"
@@ -345,12 +538,12 @@ onBeforeUnmount(() => {
 }
 
 .multicam-head {
-  padding: 6px 8px;
+  padding: 5px 8px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   flex-shrink: 0;
@@ -361,7 +554,48 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+}
+
+.codec-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+}
+
+.codec-btn {
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+
+  &:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface-hover);
+  }
+
+  &.is-active {
+    background: var(--surface-active);
+    border-color: var(--signal-blue);
+    color: var(--text);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
 }
 
 .bw-chip {
@@ -422,21 +656,24 @@ onBeforeUnmount(() => {
 }
 
 .tile-top {
-  padding: 4px 6px;
+  padding: 3px 5px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
+  min-width: 0;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   flex-shrink: 0;
 }
 
 .tile-title-group {
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .is-ok-static {
@@ -444,7 +681,9 @@ onBeforeUnmount(() => {
 }
 
 .tile-title {
-  font-size: 11px;
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--text);
   overflow: hidden;
@@ -455,15 +694,31 @@ onBeforeUnmount(() => {
 .tile-badges {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 
+.tile-fps-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--signal-ok);
+  background: var(--panel-soft);
+  color: var(--signal-ok);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .tile-zoom-btn {
-  height: 18px;
-  padding: 0 5px;
-  font-size: 10px;
+  height: 16px;
+  padding: 0 4px;
+  font-size: 9.5px;
   border: 1px solid var(--line);
+  flex-shrink: 0;
 }
 
 .tile-stage {
@@ -506,14 +761,14 @@ onBeforeUnmount(() => {
 }
 
 .tile-foot {
-  padding: 3px 6px;
+  padding: 3px 5px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   border-top: 1px solid var(--line);
   background: var(--panel);
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text-faint);
   flex-shrink: 0;
 }
@@ -525,12 +780,19 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.foot-codec {
+  color: var(--text-soft);
+  flex-shrink: 0;
+}
+
 .foot-ratio {
   color: var(--signal-blue);
   font-weight: 600;
+  flex-shrink: 0;
 }
 
 .foot-res {
   color: var(--text-faint);
+  flex-shrink: 0;
 }
 </style>

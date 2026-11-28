@@ -2,7 +2,13 @@
 import { computed, onMounted, ref } from 'vue'
 import { studioStream } from '../sdk/binaryClient'
 import { pluginRegistry } from '../sdk/registry'
-import type { McapFileSummary, OpenDatasetSummary } from '../sdk/types'
+import type {
+  McapFileSummary,
+  OpenDatasetSummary,
+  Ros1DemoBagResult,
+  Ros1Status,
+  Ros2DdsStatus
+} from '../sdk/types'
 
 const simpleCarWsUrl = ref('ws://127.0.0.1:8765')
 const zenohRestUrl = ref('http://127.0.0.1:8000')
@@ -28,6 +34,147 @@ const localPathInput = ref('')
 const openingLocalPath = ref(false)
 const localPathFeedback = ref('')
 const localPathError = ref(false)
+
+// Native ROS 2 DDS / RTPS state
+const ddsStatus = ref<Ros2DdsStatus | null>(null)
+const ddsDomainInput = ref<number>(0)
+const loadingDds = ref(false)
+const configuringDds = ref(false)
+const injectingDds = ref(false)
+const ddsFeedback = ref('')
+const ddsError = ref(false)
+
+// Native ROS 1 Master / TCPROS & .bag v2.0 state
+const ros1MasterUri = ref('http://127.0.0.1:11311')
+const ros1Status = ref<Ros1Status | null>(null)
+const ros1DemoResult = ref<Ros1DemoBagResult | null>(null)
+const loadingRos1 = ref(false)
+const connectingRos1 = ref(false)
+const loadingRos1Bag = ref(false)
+const ros1Feedback = ref('')
+const ros1Error = ref(false)
+
+async function refreshRos1Status(): Promise<void> {
+  loadingRos1.value = true
+  try {
+    const res = await studioStream.fetchRos1Status()
+    if (res) {
+      ros1Status.value = res
+      if (res.master_uri) {
+        ros1MasterUri.value = res.master_uri
+      }
+    }
+  } finally {
+    loadingRos1.value = false
+  }
+}
+
+async function connectRos1(): Promise<void> {
+  if (connectingRos1.value) return
+  const uri = ros1MasterUri.value.trim() || 'http://127.0.0.1:11311'
+  ros1MasterUri.value = uri
+  connectingRos1.value = true
+  ros1Feedback.value = ''
+  ros1Error.value = false
+  try {
+    const res = await studioStream.connectRos1Master(uri)
+    ros1Status.value = res
+    if (res.ok && res.connected) {
+      ros1Feedback.value = `已连接 ROS 1 Master (${res.nodes.length} 节点 / ${res.topics.length} 话题)`
+    } else {
+      ros1Error.value = true
+      ros1Feedback.value =
+        res.error ||
+        res.message ||
+        `未检测到运行中的 roscore (${uri})，可点击下方按钮加载 .bag v2.0 实测样例`
+    }
+  } finally {
+    connectingRos1.value = false
+  }
+}
+
+async function triggerRos1DemoBag(): Promise<void> {
+  if (loadingRos1Bag.value) return
+  loadingRos1Bag.value = true
+  ros1Feedback.value = '正在生成并原生解析 #ROSBAG V2.0 实测样例...'
+  ros1Error.value = false
+  try {
+    const res = await studioStream.loadRos1DemoBag()
+    ros1DemoResult.value = res
+    if (res.ok) {
+      const pts = res.points_emitted !== undefined ? ` · ${res.points_emitted} 点` : ''
+      const sigs = res.scalars_emitted !== undefined ? ` · ${res.scalars_emitted} 标量` : ''
+      ros1Feedback.value = `已解析 #ROSBAG V2.0：${res.records} 条记录 / ${res.topics.length} 个话题${pts}${sigs}（已推流至 3D 视口与信号示波器）`
+      await Promise.all([refreshRos1Status(), refreshDatasets()])
+    } else {
+      ros1Error.value = true
+      ros1Feedback.value = res.error ?? '加载 ROS 1 .bag v2.0 样例失败（请确认后端已启用 Wave 2 接口）'
+    }
+  } finally {
+    loadingRos1Bag.value = false
+  }
+}
+
+async function refreshDdsStatus(): Promise<void> {
+  loadingDds.value = true
+  try {
+    const res = await studioStream.fetchRos2DdsStatus()
+    if (res) {
+      ddsStatus.value = res
+      ddsDomainInput.value = res.domain_id
+    }
+  } finally {
+    loadingDds.value = false
+  }
+}
+
+async function applyDdsDomain(): Promise<void> {
+  if (configuringDds.value) return
+  const domain = Math.max(0, Math.min(232, Math.trunc(Number(ddsDomainInput.value) || 0)))
+  ddsDomainInput.value = domain
+  configuringDds.value = true
+  ddsFeedback.value = ''
+  ddsError.value = false
+  try {
+    const res = await studioStream.configureRos2Dds(domain)
+    if (res) {
+      ddsStatus.value = res
+      ddsFeedback.value = `DDS Domain ID 已切换至 ${res.domain_id} (${res.bind_addr})`
+    } else {
+      ddsError.value = true
+      ddsFeedback.value = '配置 DDS Domain 失败（请确认后端已开启 RTPS 监听）'
+    }
+  } finally {
+    configuringDds.value = false
+  }
+}
+
+async function injectRtpsDemoPacket(): Promise<void> {
+  if (injectingDds.value) return
+  injectingDds.value = true
+  ddsFeedback.value = ''
+  ddsError.value = false
+  try {
+    const res = await studioStream.injectRos2DdsDemo()
+    if (res && res.ok !== false) {
+      await refreshDdsStatus()
+      ddsFeedback.value = '已注入真实 RTPS SPDP/SEDP/DATA 测试包并完成解包'
+    } else {
+      ddsError.value = true
+      ddsFeedback.value = 'RTPS 测试包注入失败'
+    }
+  } finally {
+    injectingDds.value = false
+  }
+}
+
+function vendorBadgeClass(vendor: string): string {
+  const lower = vendor.toLowerCase()
+  if (lower.includes('fast')) return 'rs-badge--blue'
+  if (lower.includes('cyclone')) return 'rs-badge--ok'
+  if (lower.includes('robostudio')) return 'rs-badge--warn'
+  return ''
+}
 
 const activeSourceId = computed(() => studioStream.latestTelemetry.value?.source_id ?? 'slam_demo')
 const isZenohActive = computed(
@@ -186,7 +333,7 @@ function onDrop(evt: DragEvent): void {
 }
 
 onMounted(() => {
-  void Promise.all([refreshDatasets(), refreshMcap()])
+  void Promise.all([refreshDatasets(), refreshMcap(), refreshDdsStatus(), refreshRos1Status()])
 })
 </script>
 
@@ -222,7 +369,7 @@ onMounted(() => {
           </div>
         </div>
         <p class="card-desc">
-          一键加载标准开源点云与轨迹数据（PCD-LZF / KITTI-SE3 / TUM-6DoF / MCAP），即时接入 3D 视口与精度审计。
+          一键加载标准开源点云与轨迹数据（PCD-LZF / KITTI-SE3 / TUM-6DoF / MCAP / ROS 1 .bag），即时接入 3D 视口与精度审计。
         </p>
       </div>
 
@@ -279,13 +426,13 @@ onMounted(() => {
           ref="fileInputRef"
           type="file"
           class="hidden-file-input"
-          accept=".pcd,.ply,.bin,.txt,.mcap"
+          accept=".pcd,.ply,.bin,.txt,.mcap,.bag"
           @change="onFileInputChange"
         />
         <span class="drop-title">
           {{ uploading ? '正在上传并解析本地数据...' : '拖拽或点击上传本地数据集' }}
         </span>
-        <span class="drop-formats rs-mono">.pcd / .ply / .bin / .txt / .mcap</span>
+        <span class="drop-formats rs-mono">.pcd / .ply / .bin / .txt / .mcap / .bag (ROS 1 v2.0)</span>
         <span
           v-if="uploadFeedback"
           class="drop-status"
@@ -303,7 +450,7 @@ onMounted(() => {
             v-model="localPathInput"
             type="text"
             class="rs-input rs-mono url-input"
-            placeholder="输入本地绝对路径 .mcap / .pcd / .ply / .txt"
+            placeholder="输入本地绝对路径 .mcap / .bag / .pcd / .ply / .txt"
           />
           <button
             type="submit"
@@ -442,7 +589,238 @@ onMounted(() => {
       </div>
     </article>
 
-    <!-- 5. ROS 2 / Zenoh Native Bridge -->
+    <!-- 5. Native ROS 2 DDS / RTPS (Zero-Bridge) -->
+    <article
+      class="source-card"
+      :class="{ 'is-active': Boolean(ddsStatus?.multicast_active) }"
+    >
+      <div class="card-top">
+        <div class="card-title-row">
+          <span class="card-title">原生 ROS 2 DDS / RTPS (免 Bridge)</span>
+          <div class="title-tools">
+            <span
+              class="rs-badge"
+              :class="ddsStatus?.multicast_active ? 'rs-badge--ok' : 'rs-badge--warn'"
+            >
+              {{ ddsStatus?.multicast_active ? 'MULTICAST ON' : 'STANDBY' }}
+            </span>
+            <button
+              type="button"
+              class="rs-btn rs-btn--ghost btn-compact"
+              :disabled="loadingDds"
+              @click="refreshDdsStatus"
+            >
+              {{ loadingDds ? '刷新中' : '刷新' }}
+            </button>
+          </div>
+        </div>
+        <p class="card-desc">
+          纯 Rust 原生 RTPS UDP 组播发现（SPDP / SEDP / DATA CDR），免 rosbridge 与 zenoh-bridge 直连局域网 ROS 2 节点。
+        </p>
+      </div>
+
+      <div class="dds-config-row">
+        <label class="dds-domain-field">
+          <span class="dds-field-lbl">Domain ID</span>
+          <input
+            v-model.number="ddsDomainInput"
+            type="number"
+            min="0"
+            max="232"
+            class="rs-input rs-mono dds-domain-input"
+          />
+        </label>
+        <button
+          type="button"
+          class="rs-btn rs-btn--primary btn-compact"
+          :disabled="configuringDds"
+          @click="applyDdsDomain"
+        >
+          {{ configuringDds ? '应用中...' : 'Apply' }}
+        </button>
+        <button
+          type="button"
+          class="rs-btn btn-compact"
+          :disabled="injectingDds"
+          @click="injectRtpsDemoPacket"
+        >
+          {{ injectingDds ? '注入中...' : '注入真实 RTPS 测试包' }}
+        </button>
+      </div>
+
+      <div class="dds-metrics rs-mono">
+        <span>Bind: {{ ddsStatus?.bind_addr ?? '239.255.0.1:7400' }}</span>
+        <span>RTPS 包: {{ ddsStatus?.packets_received ?? 0 }}</span>
+        <span>已解包: {{ ddsStatus?.decoded_count ?? 0 }}</span>
+      </div>
+
+      <div v-if="ddsStatus && ddsStatus.participants.length > 0" class="dds-list-block">
+        <span class="rs-section-label">发现的 DDS Participants ({{ ddsStatus.participants.length }})</span>
+        <div class="dds-item-list">
+          <div
+            v-for="p in ddsStatus.participants"
+            :key="p.guid"
+            class="dds-item-row rs-mono"
+          >
+            <span class="dds-item-name" :title="p.guid">{{ p.name }}</span>
+            <span class="rs-badge" :class="vendorBadgeClass(p.vendor)">{{ p.vendor }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="ddsStatus && ddsStatus.topics.length > 0" class="dds-list-block">
+        <span class="rs-section-label">发现的话题 ({{ ddsStatus.topics.length }})</span>
+        <div class="dds-item-list">
+          <div
+            v-for="t in ddsStatus.topics"
+            :key="t.name"
+            class="dds-item-row rs-mono"
+          >
+            <span class="dds-item-name" :title="t.typeName">{{ t.name }}</span>
+            <span class="dds-topic-type">{{ t.typeName }}</span>
+            <span class="rs-badge rs-badge--ok">{{ t.count }}</span>
+          </div>
+        </div>
+      </div>
+
+      <span
+        v-if="ddsFeedback"
+        class="drop-status"
+        :class="{ 'is-error': ddsError }"
+      >
+        {{ ddsFeedback }}
+      </span>
+    </article>
+
+    <!-- 5b. Native ROS 1 Master / TCPROS & .bag v2.0 -->
+    <article
+      class="source-card"
+      :class="{ 'is-active': Boolean(ros1Status?.connected || ros1DemoResult?.ok) }"
+    >
+      <div class="card-top">
+        <div class="card-title-row">
+          <span class="card-title">原生 ROS 1 Master / .bag v2.0 (双栖兼容)</span>
+          <div class="title-tools">
+            <span
+              class="rs-badge"
+              :class="
+                ros1Status?.connected
+                  ? 'rs-badge--ok'
+                  : ros1DemoResult?.ok
+                    ? 'rs-badge--blue'
+                    : ''
+              "
+            >
+              {{
+                ros1Status?.connected
+                  ? 'MASTER ON'
+                  : ros1DemoResult?.ok
+                    ? 'BAG V2.0'
+                    : 'OFFLINE'
+              }}
+            </span>
+            <button
+              type="button"
+              class="rs-btn rs-btn--ghost btn-compact"
+              :disabled="loadingRos1"
+              @click="refreshRos1Status"
+            >
+              {{ loadingRos1 ? '刷新中' : '刷新' }}
+            </button>
+          </div>
+        </div>
+        <p class="card-desc">
+          零 rospy/roscpp 依赖直连 ROS 1 Melodic/Noetic XML-RPC Master &amp; TCPROS，并支持离线原生解析 #ROSBAG V2.0 数据包。
+        </p>
+      </div>
+
+      <form class="url-row" @submit.prevent="connectRos1">
+        <input
+          v-model="ros1MasterUri"
+          type="text"
+          class="rs-input rs-mono url-input"
+          placeholder="http://127.0.0.1:11311"
+          aria-label="ROS_MASTER_URI"
+        />
+        <button
+          type="submit"
+          class="rs-btn rs-btn--primary btn-compact"
+          :disabled="connectingRos1"
+        >
+          {{ connectingRos1 ? '连接中...' : '连接 ROS 1 Master' }}
+        </button>
+      </form>
+
+      <div class="ros1-actions-row">
+        <button
+          type="button"
+          class="rs-btn btn-compact"
+          :disabled="loadingRos1Bag"
+          @click="triggerRos1DemoBag"
+        >
+          {{ loadingRos1Bag ? '生成并解析中...' : '加载 ROS 1 .bag v2.0 实测样例' }}
+        </button>
+        <span
+          v-if="ros1DemoResult?.ok"
+          class="rs-mono ros1-bag-summary"
+        >
+          {{ ros1DemoResult.records }} records · {{ ros1DemoResult.topics.length }} topics
+          <template v-if="ros1DemoResult.points_emitted !== undefined">
+            · {{ ros1DemoResult.points_emitted }} pts
+          </template>
+        </span>
+      </div>
+
+      <div v-if="ros1Status && !ros1Status.connected && !ros1DemoResult?.ok" class="ros1-offline-hint">
+        当前未检测到运行中的 roscore（{{ ros1Status.master_uri }}）；可直接点击上方按钮生成并解析真实 #ROSBAG V2.0 样例包。
+      </div>
+
+      <div v-if="ros1Status && ros1Status.nodes.length > 0" class="dds-list-block">
+        <span class="rs-section-label">发现的 ROS 1 节点 ({{ ros1Status.nodes.length }})</span>
+        <div class="sdk-chips">
+          <span
+            v-for="nodeName in ros1Status.nodes.slice(0, 10)"
+            :key="nodeName"
+            class="rs-badge rs-badge--ok"
+          >
+            {{ nodeName }}
+          </span>
+          <span v-if="ros1Status.nodes.length > 10" class="rs-badge">
+            +{{ ros1Status.nodes.length - 10 }}
+          </span>
+        </div>
+      </div>
+
+      <div
+        v-if="(ros1Status?.topics.length ?? 0) > 0 || (ros1DemoResult?.topics.length ?? 0) > 0"
+        class="dds-list-block"
+      >
+        <span class="rs-section-label">
+          ROS 1 话题 ({{ (ros1Status?.topics.length ? ros1Status.topics : ros1DemoResult?.topics ?? []).length }})
+        </span>
+        <div class="dds-item-list">
+          <div
+            v-for="t in (ros1Status?.topics.length ? ros1Status.topics : ros1DemoResult?.topics ?? [])"
+            :key="t.name"
+            class="dds-item-row rs-mono"
+          >
+            <span class="dds-item-name" :title="t.msgType">{{ t.name }}</span>
+            <span class="dds-topic-type">{{ t.msgType }}</span>
+            <span v-if="t.count !== undefined" class="rs-badge rs-badge--ok">{{ t.count }}</span>
+          </div>
+        </div>
+      </div>
+
+      <span
+        v-if="ros1Feedback"
+        class="drop-status"
+        :class="{ 'is-error': ros1Error }"
+      >
+        {{ ros1Feedback }}
+      </span>
+    </article>
+
+    <!-- 6. ROS 2 / Zenoh Native Bridge -->
     <article
       class="source-card"
       :class="{ 'is-active': isZenohActive }"
@@ -801,5 +1179,108 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+.dds-config-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dds-domain-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dds-field-lbl {
+  font-size: 10px;
+  color: var(--text-soft);
+  white-space: nowrap;
+}
+
+.dds-domain-input {
+  width: 58px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+.dds-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 10px;
+  color: var(--text-soft);
+}
+
+.dds-list-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dds-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dds-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 10px;
+  min-width: 0;
+}
+
+.dds-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.dds-topic-type {
+  color: var(--text-faint);
+  font-size: 9.5px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ros1-actions-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ros1-bag-summary {
+  font-size: 10px;
+  color: var(--signal-blue);
+}
+
+.ros1-offline-hint {
+  font-size: 10px;
+  color: var(--text-faint);
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px dashed var(--line-strong);
+  background: var(--panel);
+  line-height: 1.4;
 }
 </style>

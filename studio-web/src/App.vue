@@ -406,13 +406,13 @@ onBeforeUnmount(() => {
 }
 
 .studio-topbar {
-  height: 38px;
-  min-height: 38px;
+  height: 36px;
+  min-height: 36px;
   padding: 0 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   user-select: none;
@@ -421,14 +421,14 @@ onBeforeUnmount(() => {
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
 }
 
 .brand-wordmark {
   font-family: var(--serif);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--text);
@@ -440,25 +440,31 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 1px;
-  padding: 2px;
+  padding: 1px 2px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
   background: var(--bg);
   min-width: 0;
   overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 .preset-pill {
-  height: 22px;
-  padding: 0 6px;
+  height: 21px;
+  padding: 0 5px;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text-soft);
   font-family: var(--sans);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 
   &:hover {
@@ -476,8 +482,14 @@ onBeforeUnmount(() => {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
+
+  .rs-btn {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
 }
 
 .hidden-file-input {
@@ -485,7 +497,7 @@ onBeforeUnmount(() => {
 }
 
 .topbar-toast {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--signal-ok);
   white-space: nowrap;
 }
@@ -502,11 +514,11 @@ onBeforeUnmount(() => {
 }
 
 .ws-pill {
-  height: 26px;
-  padding: 0 8px;
+  height: 24px;
+  padding: 0 7px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
   background: var(--bg);

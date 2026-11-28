@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::octree::OctreeLodMap;
+use crate::signals::SignalBus;
 use crate::slam::PoseGraph;
 use crate::voxel::{VoxelHashMap, DEFAULT_VOXEL_SIZE_M};
 use crate::wire::{
@@ -102,6 +103,9 @@ pub struct StudioStore {
     pub latest_vla: Option<(u64, VlaVlmOverlayPayload)>,
     pub latest_joint_states: Option<(u64, JointStatesPayload)>,
     pub latest_splats: Option<(u64, Vec<GaussianSplat>)>,
+    pub custom_cdr_topics: BTreeMap<String, serde_json::Value>,
+    pub custom_numeric_series: BTreeMap<String, f64>,
+    pub signals: SignalBus,
     pub episode_ring: VecDeque<RecordedEpisodeMessage>,
     pub vla_prompt: String,
     pub telemetry: TelemetryTimelinePayload,
@@ -129,6 +133,9 @@ impl StudioStore {
             latest_vla: None,
             latest_joint_states: None,
             latest_splats: None,
+            custom_cdr_topics: BTreeMap::new(),
+            custom_numeric_series: BTreeMap::new(),
+            signals: SignalBus::new(),
             episode_ring: VecDeque::with_capacity(MAX_EPISODE_RING_ENTRIES),
             vla_prompt: "Navigate courtyard under skybridge and inspect parked shuttle bay"
                 .to_string(),
@@ -172,6 +179,8 @@ impl StudioStore {
         self.latest_vla = None;
         self.latest_joint_states = None;
         self.latest_splats = None;
+        self.custom_cdr_topics.clear();
+        self.custom_numeric_series.clear();
         self.episode_ring.clear();
         self.telemetry.source_id = source_id.to_string();
         self.telemetry.mode = mode.to_string();
@@ -263,7 +272,7 @@ impl StudioStore {
         }
         if let Some((ts, splats)) = self.latest_splats.clone() {
             if !splats.is_empty() {
-                for (idx, chunk) in splats.chunks(2048).enumerate() {
+                for (idx, chunk) in splats.chunks(4000).enumerate() {
                     let seq = self.next_seq();
                     frames.push(encode_gaussian_splat_batch(ts, seq, idx == 0, chunk));
                 }

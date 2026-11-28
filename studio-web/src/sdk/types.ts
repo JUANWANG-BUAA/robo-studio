@@ -300,6 +300,126 @@ export interface PersistedDiyPlugin {
   updated_at_ms?: number
 }
 
+export type UrdfPresetId =
+  | 'so101_mesh'
+  | 'simplecar_mesh'
+  | 'so101_arm'
+  | 'simplecar_mobile'
+  | 'custom'
+
+export interface UrdfAssetUploadResult {
+  ok: boolean
+  path?: string
+  packageUri?: string
+  url?: string
+  sizeBytes?: number
+  error?: string
+}
+
+export interface GaussianSplatStats {
+  splatCount: number
+  sortMs: number
+  capacity: number
+}
+
+export interface Ros2DdsParticipant {
+  guid: string
+  name: string
+  vendor: string
+  unicastLocators?: string[]
+  lastSeenMs?: number
+}
+
+export interface Ros2DdsTopic {
+  name: string
+  typeName: string
+  count: number
+}
+
+export interface Ros2DdsStatus {
+  ok: boolean
+  domain_id: number
+  multicast_active: boolean
+  bind_addr: string
+  multicast_group?: string
+  participants: Ros2DdsParticipant[]
+  topics: Ros2DdsTopic[]
+  decoded_count: number
+  packets_received: number
+  error?: string
+}
+
+export interface Ros2CdrDecodeRequest {
+  msg_type: string
+  schema: string
+  payload: Record<string, unknown>
+}
+
+export interface Ros2CdrNumericPoint {
+  path: string
+  value: number
+}
+
+export interface Ros2CdrDecodeResponse {
+  ok: boolean
+  msg_type?: string
+  cdr_bytes?: number
+  cdr_hex?: string
+  decoded?: unknown
+  numeric_series?: Ros2CdrNumericPoint[]
+  error?: string
+}
+
+export interface Ros1TopicInfo {
+  name: string
+  msgType: string
+  count?: number
+}
+
+export interface Ros1Status {
+  ok: boolean
+  connected: boolean
+  master_uri: string
+  nodes: string[]
+  topics: Ros1TopicInfo[]
+  bag_loaded?: string
+  bag_records?: number
+  bag_topics?: number
+  bag_points?: number
+  error?: string
+  message?: string
+}
+
+export interface Ros1DemoBagResult {
+  ok: boolean
+  filename?: string
+  path?: string
+  records: number
+  topics: Ros1TopicInfo[]
+  points_emitted?: number
+  scalars_emitted?: number
+  bytes?: number
+  message?: string
+  error?: string
+}
+
+export interface SignalSamplePoint {
+  ts_ns: number
+  value: number
+}
+
+export interface SignalsResponse {
+  ok: boolean
+  series: Record<string, SignalSamplePoint[]>
+}
+
+export interface IngestScalarsResult {
+  ok: boolean
+  accepted?: number
+  ts_ns?: number
+  error?: string
+}
+
 // ==================== Studio Plugin SDK Contracts ====================
 
 export interface PanelPluginManifest {

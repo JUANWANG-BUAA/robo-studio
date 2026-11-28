@@ -42,7 +42,10 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
               type: 'leaf',
               id: 'leaf-slam-right-bottom',
               activeTabId: 'tab-slam-diag',
-              tabs: [{ id: 'tab-slam-diag', pluginId: 'slam-diagnostics', title: 'SLAM 诊断' }]
+              tabs: [
+                { id: 'tab-slam-diag', pluginId: 'slam-diagnostics', title: 'SLAM 诊断' },
+                { id: 'tab-slam-plotter', pluginId: 'signal-plotter', title: '信号示波器' }
+              ]
             }
           ]
         }
@@ -216,6 +219,7 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
               activeTabId: 'tab-dev-inspector',
               tabs: [
                 { id: 'tab-dev-inspector', pluginId: 'dev-inspector', title: '开发剖析器' },
+                { id: 'tab-dev-plotter', pluginId: 'signal-plotter', title: '信号示波器' },
                 { id: 'tab-dev-proj', pluginId: 'lidar-camera-proj', title: '雷视外参' },
                 { id: 'tab-dev-urdf', pluginId: 'urdf-control', title: 'URDF 关节' }
               ]

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::mcap_reader::McapRecording;
+use crate::rosbag1::Ros1Bag;
 use crate::tf::{euler_zyx_to_quat, quat_normalize, quat_to_euler_zyx, rotate_vec3};
 use crate::wire::GaussianSplat;
 
@@ -1548,6 +1549,24 @@ pub fn discover_open_datasets(dir: &Path) -> Vec<OpenDatasetSummary> {
                             gt_path: None,
                             size_bytes,
                             summary_text: format!("{msg_count} msgs, {topic_count} topics (MCAP v0)"),
+                            points_or_frames: msg_count,
+                        });
+                    }
+                }
+                "bag" => {
+                    if let Ok(bag) = Ros1Bag::from_file(p) {
+                        let id = unique_id(sanitize_id(stem), &mut used_ids);
+                        let msg_count = bag.messages.len();
+                        let topic_count = bag.topic_summaries().len();
+                        out.push(OpenDatasetSummary {
+                            id,
+                            name: fname,
+                            format: "rosbag_v2".to_string(),
+                            category: "rosbag1".to_string(),
+                            path: p.display().to_string(),
+                            gt_path: None,
+                            size_bytes,
+                            summary_text: format!("{msg_count} msgs, {topic_count} topics (ROS 1 .bag v2.0)"),
                             points_or_frames: msg_count,
                         });
                     }

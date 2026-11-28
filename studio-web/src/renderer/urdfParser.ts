@@ -1,4 +1,8 @@
 import * as THREE from 'three'
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
+import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { rosToThreePos, rosToThreeQuat } from './coords'
 
 // ==================== Parsed URDF Data Structures ====================
@@ -7,6 +11,7 @@ export type UrdfGeometrySpec =
   | { kind: 'box'; size: [number, number, number] }
   | { kind: 'cylinder'; radius: number; length: number }
   | { kind: 'sphere'; radius: number }
+  | { kind: 'mesh'; filename: string; scale: [number, number, number] }
 
 export interface UrdfOriginSpec {
   xyz: [number, number, number]
@@ -203,6 +208,17 @@ export function parseUrdfXml(xmlText: string): ParsedUrdfRobot {
             }
             break
           }
+          if (sTag === 'mesh') {
+            const filename = shapeEl.getAttribute('filename')?.trim() ?? ''
+            if (filename.length > 0) {
+              geometry = {
+                kind: 'mesh',
+                filename,
+                scale: parseVec3Attr(shapeEl.getAttribute('scale'), [1, 1, 1])
+              }
+              break
+            }
+          }
         }
         if (!geometry) continue
 
@@ -351,16 +367,166 @@ function createCollarQuaternion(axisThree: THREE.Vector3): THREE.Quaternion {
   return q
 }
 
+// ==================== URDF Mesh URI Resolver & Cached Async Loader ====================
+
+export interface BuildUrdfTreeOptions {
+  onAssetLoaded?: () => void
+}
+
+interface CachedMeshTemplate {
+  kind: 'stl' | 'obj' | 'dae' | 'gltf'
+  geometry?: THREE.BufferGeometry
+  object?: THREE.Object3D
+}
+
+const meshTemplateCache = new Map<string, Promise<CachedMeshTemplate>>()
+
+const stlLoader = new STLLoader()
+const objLoader = new OBJLoader()
+const colladaLoader = new ColladaLoader()
+const gltfLoader = new GLTFLoader()
+
+/**
+ * Resolves ROS URDF mesh URIs into fetchable HTTP paths:
+ * - `package://<rest>` -> `/api/urdf/assets/<rest>`
+ * - `http://` / `https://` / `/api/...` -> pass through
+ * - relative `meshes/foo.stl` -> `/api/urdf/assets/robostudio_models/meshes/foo.stl`
+ */
+export function resolveUrdfMeshUri(uri: string): string {
+  const trimmed = uri.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('package://')) {
+    const rest = trimmed.slice('package://'.length).replace(/^\/+/, '')
+    return `/api/urdf/assets/${rest}`
+  }
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/api/') ||
+    trimmed.startsWith('/')
+  ) {
+    return trimmed
+  }
+  const rel = trimmed.replace(/^\.\//, '').replace(/^\/+/, '')
+  return `/api/urdf/assets/robostudio_models/${rel}`
+}
+
+function detectMeshExtension(url: string): 'stl' | 'obj' | 'dae' | 'gltf' {
+  const clean = url.split('?')[0].split('#')[0].toLowerCase()
+  if (clean.endsWith('.obj')) return 'obj'
+  if (clean.endsWith('.dae')) return 'dae'
+  if (clean.endsWith('.glb') || clean.endsWith('.gltf')) return 'gltf'
+  return 'stl'
+}
+
+function ensureNormalsRecursive(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh && obj.geometry instanceof THREE.BufferGeometry) {
+      if (!obj.geometry.getAttribute('normal')) {
+        obj.geometry.computeVertexNormals()
+      }
+    }
+  })
+}
+
+function loadCachedMeshTemplate(url: string): Promise<CachedMeshTemplate> {
+  const existing = meshTemplateCache.get(url)
+  if (existing) return existing
+
+  const ext = detectMeshExtension(url)
+  const pending = (async (): Promise<CachedMeshTemplate> => {
+    if (ext === 'stl') {
+      const geo = await stlLoader.loadAsync(url)
+      if (!geo.getAttribute('normal')) {
+        geo.computeVertexNormals()
+      }
+      geo.computeBoundingSphere()
+      return { kind: 'stl', geometry: geo }
+    }
+    if (ext === 'obj') {
+      const obj = await objLoader.loadAsync(url)
+      ensureNormalsRecursive(obj)
+      return { kind: 'obj', object: obj }
+    }
+    if (ext === 'dae') {
+      const collada = await colladaLoader.loadAsync(url)
+      if (!collada || !collada.scene) {
+        throw new Error(`ColladaLoader returned empty scene for ${url}`)
+      }
+      ensureNormalsRecursive(collada.scene)
+      return { kind: 'dae', object: collada.scene }
+    }
+    const gltf = await gltfLoader.loadAsync(url)
+    ensureNormalsRecursive(gltf.scene)
+    return { kind: 'gltf', object: gltf.scene }
+  })().catch((err) => {
+    // Evict failed entries so later retries (e.g. after upload or backend restart) can succeed
+    meshTemplateCache.delete(url)
+    throw err
+  })
+
+  meshTemplateCache.set(url, pending)
+  return pending
+}
+
+function instantiateMeshFromTemplate(
+  tpl: CachedMeshTemplate,
+  mat: THREE.MeshStandardMaterial,
+  rosScale: [number, number, number]
+): THREE.Object3D {
+  const holder = new THREE.Group()
+  holder.name = `urdf-mesh:${tpl.kind}`
+
+  if (tpl.kind === 'stl' && tpl.geometry) {
+    const mesh = new THREE.Mesh(tpl.geometry, mat)
+    // ROS Z-up STL -> Three.js Y-up: Rx(-PI/2) maps (x, y, z) -> (x, z, -y)
+    mesh.rotation.x = -Math.PI / 2
+    mesh.scale.set(rosScale[0], rosScale[1], rosScale[2])
+    holder.add(mesh)
+    return holder
+  }
+
+  if (tpl.object) {
+    const cloned = tpl.object.clone(true)
+    cloned.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        const existingMat = child.material
+        const hasTexture =
+          existingMat instanceof THREE.MeshStandardMaterial && Boolean(existingMat.map)
+        if (!hasTexture) {
+          child.material = mat
+        }
+      }
+    })
+    if (tpl.kind === 'obj') {
+      cloned.rotation.x = -Math.PI / 2
+      cloned.scale.set(rosScale[0], rosScale[1], rosScale[2])
+    } else {
+      // ColladaLoader auto-handles Z_UP and glTF 2.0 is natively Y-up
+      cloned.scale.set(rosScale[0], rosScale[2], rosScale[1])
+    }
+    holder.add(cloned)
+    return holder
+  }
+
+  return holder
+}
+
 /**
  * Builds a Three.js kinematic scene graph in Three.js Y-up space from a ParsedUrdfRobot.
  */
-export function buildUrdfThreeTree(parsed: ParsedUrdfRobot): BuiltUrdfThreeTree {
+export function buildUrdfThreeTree(
+  parsed: ParsedUrdfRobot,
+  options?: BuildUrdfTreeOptions
+): BuiltUrdfThreeTree {
   const root = new THREE.Group()
   root.name = `urdf-robot:${parsed.name}`
 
+  let disposed = false
   const ownedGeos: THREE.BufferGeometry[] = []
   const ownedMats: THREE.Material[] = []
   const linkGroups = new Map<string, THREE.Group>()
+  const linkEffortMats = new Map<string, THREE.MeshStandardMaterial[]>()
   const jointHandles = new Map<string, UrdfJointHandle>()
 
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
@@ -372,12 +538,79 @@ export function buildUrdfThreeTree(parsed: ParsedUrdfRobot): BuiltUrdfThreeTree 
     return m
   }
 
+  const placeholderGeo = trackGeo(new THREE.BoxGeometry(0.064, 0.064, 0.064))
+  const fallbackMeshGeo = trackGeo(new THREE.BoxGeometry(0.072, 0.072, 0.072))
+
   // 1. Construct Three.js Group for every link and its visuals
   for (const [linkName, linkSpec] of parsed.links.entries()) {
     const linkGroup = new THREE.Group()
     linkGroup.name = `link:${linkName}`
+    const matsForLink: THREE.MeshStandardMaterial[] = []
 
     for (const vis of linkSpec.visuals) {
+      const [r, g, b, a] = vis.colorRgba
+      const mat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color(r, g, b),
+          roughness: 0.44,
+          metalness: 0.30,
+          transparent: a < 0.99,
+          opacity: a
+        })
+      )
+      matsForLink.push(mat)
+
+      if (vis.geometry.kind === 'mesh') {
+        const visualAnchor = new THREE.Group()
+        visualAnchor.name = `visual-mesh:${vis.geometry.filename}`
+        applyRosOrigin(visualAnchor, vis.origin)
+
+        // Subtle translucent wireframe placeholder while STL/OBJ/DAE/GLB is fetching
+        const phMat = trackMat(
+          new THREE.MeshStandardMaterial({
+            color: new THREE.Color(r, g, b),
+            wireframe: true,
+            transparent: true,
+            opacity: 0.42,
+            roughness: 0.6,
+            metalness: 0.1
+          })
+        )
+        const placeholderMesh = new THREE.Mesh(placeholderGeo, phMat)
+        visualAnchor.add(placeholderMesh)
+        linkGroup.add(visualAnchor)
+
+        const resolvedUrl = resolveUrdfMeshUri(vis.geometry.filename)
+        const meshScale = vis.geometry.scale
+        const filenameForLog = vis.geometry.filename
+
+        void loadCachedMeshTemplate(resolvedUrl)
+          .then((tpl) => {
+            if (disposed) return
+            visualAnchor.remove(placeholderMesh)
+            const realObj = instantiateMeshFromTemplate(tpl, mat, meshScale)
+            visualAnchor.add(realObj)
+            options?.onAssetLoaded?.()
+          })
+          .catch((err) => {
+            if (disposed) return
+            console.warn(
+              `[UrdfParser] Mesh load failed for "${filenameForLog}" (${resolvedUrl}), using fallback primitive:`,
+              err
+            )
+            visualAnchor.remove(placeholderMesh)
+            const fallbackMesh = new THREE.Mesh(fallbackMeshGeo, mat)
+            fallbackMesh.scale.set(
+              Math.max(0.25, Math.abs(meshScale[0])),
+              Math.max(0.25, Math.abs(meshScale[2])),
+              Math.max(0.25, Math.abs(meshScale[1]))
+            )
+            visualAnchor.add(fallbackMesh)
+            options?.onAssetLoaded?.()
+          })
+        continue
+      }
+
       let geo: THREE.BufferGeometry
       if (vis.geometry.kind === 'box') {
         const [sx, sy, sz] = vis.geometry.size
@@ -390,23 +623,13 @@ export function buildUrdfThreeTree(parsed: ParsedUrdfRobot): BuiltUrdfThreeTree 
         geo = trackGeo(new THREE.SphereGeometry(vis.geometry.radius, 16, 12))
       }
 
-      const [r, g, b, a] = vis.colorRgba
-      const mat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: new THREE.Color(r, g, b),
-          roughness: 0.48,
-          metalness: 0.28,
-          transparent: a < 0.99,
-          opacity: a
-        })
-      )
-
       const mesh = new THREE.Mesh(geo, mat)
       applyRosOrigin(mesh, vis.origin)
       linkGroup.add(mesh)
     }
 
     linkGroups.set(linkName, linkGroup)
+    linkEffortMats.set(linkName, matsForLink)
   }
 
   // Shared collar geometry for articulated joint effort visualization
@@ -454,6 +677,7 @@ export function buildUrdfThreeTree(parsed: ParsedUrdfRobot): BuiltUrdfThreeTree 
       pivotGroup.add(collarMesh)
     }
 
+    const childMats = linkEffortMats.get(jSpec.child) ?? []
     const lower = jSpec.limit?.lower ?? (jSpec.type === 'prismatic' ? -0.5 : -Math.PI)
     const upper = jSpec.limit?.upper ?? (jSpec.type === 'prismatic' ? 1.0 : Math.PI)
     let currentPos = 0
@@ -493,6 +717,12 @@ export function buildUrdfThreeTree(parsed: ParsedUrdfRobot): BuiltUrdfThreeTree 
         collarMat.color.copy(scratchColor)
         collarMat.emissive.copy(scratchColor)
         collarMat.emissiveIntensity = 0.08 + t * 0.36
+
+        // Subtle editorial torque tint on attached child link STL/mesh materials
+        for (const m of childMats) {
+          m.emissive.copy(scratchColor)
+          m.emissiveIntensity = t > 0.2 ? (t - 0.2) * 0.24 : 0
+        }
       }
     }
 
@@ -518,6 +748,7 @@ export function buildUrdfThreeTree(parsed: ParsedUrdfRobot): BuiltUrdfThreeTree 
     joints: jointHandles,
     endEffectorLink,
     dispose(): void {
+      disposed = true
       for (const g of ownedGeos) g.dispose()
       for (const m of ownedMats) m.dispose()
       ownedGeos.length = 0
@@ -872,6 +1103,345 @@ export const BUILTIN_URDF_SIMPLECAR = `<?xml version="1.0"?>
       <origin xyz="0.09 0 0.01" rpy="0 0 0"/>
       <geometry><box size="0.05 0.13 0.045"/></geometry>
       <material name="amber_trim"/>
+    </visual>
+  </link>
+
+  <joint name="ee_fixed" type="fixed">
+    <parent link="gimbal_head_link"/>
+    <child link="ee_link"/>
+    <origin xyz="0.12 0 0.05" rpy="0 0 0"/>
+  </joint>
+  <link name="ee_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><sphere radius="0.015"/></geometry>
+      <material name="amber_trim"/>
+    </visual>
+  </link>
+</robot>`
+
+/**
+ * Built-in 6-DoF SO-101 Pro CAD-Mesh URDF Preset (STL meshes via package://robostudio_models/...).
+ * Uses real sculpted STL assets served from /api/urdf/assets/robostudio_models/meshes/*.stl.
+ */
+export const BUILTIN_URDF_SO101_MESH = `<?xml version="1.0"?>
+<robot name="so101_mesh">
+  <material name="slate_dark">
+    <color rgba="0.20 0.25 0.31 1.0"/>
+  </material>
+  <material name="slate_body">
+    <color rgba="0.31 0.39 0.47 1.0"/>
+  </material>
+  <material name="mineral_alloy">
+    <color rgba="0.56 0.64 0.72 1.0"/>
+  </material>
+  <material name="amber_accent">
+    <color rgba="0.78 0.64 0.36 1.0"/>
+  </material>
+  <material name="sage_tip">
+    <color rgba="0.49 0.66 0.51 1.0"/>
+  </material>
+
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/so101_base.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="slate_dark"/>
+    </visual>
+  </link>
+
+  <joint name="shoulder_pan" type="revolute">
+    <parent link="base_link"/>
+    <child link="shoulder_link"/>
+    <origin xyz="0 0 0.084" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.4" upper="2.4" effort="12" velocity="3.0"/>
+  </joint>
+
+  <link name="shoulder_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/so101_shoulder.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="slate_body"/>
+    </visual>
+  </link>
+
+  <joint name="shoulder_lift" type="revolute">
+    <parent link="shoulder_link"/>
+    <child link="upper_arm_link"/>
+    <origin xyz="0 0 0.104" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.9" upper="1.9" effort="12" velocity="2.8"/>
+  </joint>
+
+  <link name="upper_arm_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/so101_upper_arm.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="mineral_alloy"/>
+    </visual>
+  </link>
+
+  <joint name="elbow_flex" type="revolute">
+    <parent link="upper_arm_link"/>
+    <child link="lower_arm_link"/>
+    <origin xyz="0 0 0.240" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="2.2" effort="10" velocity="3.0"/>
+  </joint>
+
+  <link name="lower_arm_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/so101_forearm.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="slate_body"/>
+    </visual>
+  </link>
+
+  <joint name="wrist_flex" type="revolute">
+    <parent link="lower_arm_link"/>
+    <child link="wrist_link"/>
+    <origin xyz="0 0 0.220" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.85" upper="1.85" effort="6" velocity="3.5"/>
+  </joint>
+
+  <link name="wrist_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/so101_wrist.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="mineral_alloy"/>
+    </visual>
+  </link>
+
+  <joint name="wrist_roll" type="revolute">
+    <parent link="wrist_link"/>
+    <child link="gripper_base_link"/>
+    <origin xyz="0 0 0.092" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.8" upper="2.8" effort="5" velocity="4.0"/>
+  </joint>
+
+  <link name="gripper_base_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/so101_gripper.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="slate_dark"/>
+    </visual>
+  </link>
+
+  <joint name="gripper" type="revolute">
+    <parent link="gripper_base_link"/>
+    <child link="jaw_link"/>
+    <origin xyz="0 -0.024 0.056" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-0.2" upper="1.25" effort="4" velocity="4.0"/>
+  </joint>
+
+  <link name="jaw_link">
+    <visual>
+      <origin xyz="0 0 0.036" rpy="0 0 0"/>
+      <geometry><box size="0.016 0.012 0.068"/></geometry>
+      <material name="amber_accent"/>
+    </visual>
+  </link>
+
+  <joint name="ee_fixed" type="fixed">
+    <parent link="gripper_base_link"/>
+    <child link="ee_link"/>
+    <origin xyz="0 0 0.128" rpy="0 0 0"/>
+  </joint>
+
+  <link name="ee_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><sphere radius="0.014"/></geometry>
+      <material name="sage_tip"/>
+    </visual>
+  </link>
+</robot>`
+
+/**
+ * Built-in SimpleCar CAD-Mesh URDF Preset (STL meshes via package://robostudio_models/...).
+ * Uses chassis_hull.stl, wheel_assembly.stl (x4), and lidar_turret.stl.
+ */
+export const BUILTIN_URDF_SIMPLECAR_MESH = `<?xml version="1.0"?>
+<robot name="simplecar_mesh">
+  <material name="chassis_slate">
+    <color rgba="0.22 0.28 0.35 1.0"/>
+  </material>
+  <material name="deck_steel">
+    <color rgba="0.34 0.41 0.49 1.0"/>
+  </material>
+  <material name="tire_charcoal">
+    <color rgba="0.14 0.17 0.21 1.0"/>
+  </material>
+  <material name="column_alloy">
+    <color rgba="0.50 0.58 0.66 1.0"/>
+  </material>
+  <material name="lidar_blue">
+    <color rgba="0.33 0.46 0.62 1.0"/>
+  </material>
+  <material name="amber_trim">
+    <color rgba="0.78 0.64 0.36 1.0"/>
+  </material>
+
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/chassis_hull.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="chassis_slate"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.54" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.052" length="0.36"/></geometry>
+      <material name="column_alloy"/>
+    </visual>
+  </link>
+
+  <joint name="wheel_fl" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_fl_link"/>
+    <origin xyz="0.30 0.32 0.155" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+  <link name="wheel_fl_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/wheel_assembly.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="tire_charcoal"/>
+    </visual>
+  </link>
+
+  <joint name="wheel_fr" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_fr_link"/>
+    <origin xyz="0.30 -0.32 0.155" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+  <link name="wheel_fr_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/wheel_assembly.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="tire_charcoal"/>
+    </visual>
+  </link>
+
+  <joint name="wheel_rl" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_rl_link"/>
+    <origin xyz="-0.30 0.32 0.155" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+  <link name="wheel_rl_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/wheel_assembly.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="tire_charcoal"/>
+    </visual>
+  </link>
+
+  <joint name="wheel_rr" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_rr_link"/>
+    <origin xyz="-0.30 -0.32 0.155" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+  <link name="wheel_rr_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/wheel_assembly.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="tire_charcoal"/>
+    </visual>
+  </link>
+
+  <joint name="lift_joint" type="prismatic">
+    <parent link="base_link"/>
+    <child link="lift_carriage_link"/>
+    <origin xyz="0 0 0.74" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-0.30" upper="1.00" effort="80" velocity="0.35"/>
+  </joint>
+
+  <link name="lift_carriage_link">
+    <visual>
+      <origin xyz="0 0 -0.18" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.038" length="0.42"/></geometry>
+      <material name="column_alloy"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.03" rpy="0 0 0"/>
+      <geometry><box size="0.28 0.28 0.04"/></geometry>
+      <material name="deck_steel"/>
+    </visual>
+  </link>
+
+  <joint name="gimbal_yaw" type="revolute">
+    <parent link="lift_carriage_link"/>
+    <child link="gimbal_yaw_link"/>
+    <origin xyz="0 0 0.09" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-0.5236" upper="0.5236" effort="8" velocity="2.0"/>
+  </joint>
+  <link name="gimbal_yaw_link">
+    <visual>
+      <origin xyz="0 0 0.035" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.055" length="0.07"/></geometry>
+      <material name="chassis_slate"/>
+    </visual>
+  </link>
+
+  <joint name="gimbal_pitch" type="revolute">
+    <parent link="gimbal_yaw_link"/>
+    <child link="gimbal_pitch_link"/>
+    <origin xyz="0 0 0.085" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.5236" upper="0.5236" effort="8" velocity="2.0"/>
+  </joint>
+  <link name="gimbal_pitch_link">
+    <visual>
+      <origin xyz="0 0 0.02" rpy="0 0 0"/>
+      <geometry><box size="0.14 0.16 0.08"/></geometry>
+      <material name="deck_steel"/>
+    </visual>
+  </link>
+
+  <joint name="gimbal_roll" type="revolute">
+    <parent link="gimbal_pitch_link"/>
+    <child link="gimbal_head_link"/>
+    <origin xyz="0.02 0 0.06" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-0.5236" upper="0.5236" effort="6" velocity="2.0"/>
+  </joint>
+  <link name="gimbal_head_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robostudio_models/meshes/lidar_turret.stl" scale="1 1 1"/>
+      </geometry>
+      <material name="lidar_blue"/>
     </visual>
   </link>
 

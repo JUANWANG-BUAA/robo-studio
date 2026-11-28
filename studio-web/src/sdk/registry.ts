@@ -14,6 +14,7 @@ import DiyWorkbenchPanel from '../plugins/DiyWorkbenchPanel.vue'
 import DevInspectorPanel from '../plugins/DevInspectorPanel.vue'
 import MultiCamVideoPanel from '../plugins/MultiCamVideoPanel.vue'
 import UrdfControlPanel from '../plugins/UrdfControlPanel.vue'
+import { WAVE2_PANEL_MANIFESTS } from '../plugins/index'
 
 class StudioPluginRegistry {
   readonly panels: Ref<PanelPluginManifest[]> = ref([])
@@ -225,7 +226,11 @@ export function registerBuiltinPlugins(): void {
     component: UrdfControlPanel
   })
 
-  // 5 Built-in Protocol Plugins
+  for (const manifest of WAVE2_PANEL_MANIFESTS) {
+    pluginRegistry.definePanelPlugin(manifest)
+  }
+
+  // 6 Built-in Protocol Plugins
   pluginRegistry.defineProtocolPlugin({
     id: 'slam_demo',
     name: 'SLAM 基准演示引擎',
@@ -266,5 +271,14 @@ export function registerBuiltinPlugins(): void {
     description: '原生桥接 ROS 2 Humble / Zenoh 1.0 实时话题流，支持零拷贝点云、TF 与多相机订阅',
     defaultUrl: 'http://127.0.0.1:8000',
     bidirectional: true
+  })
+
+  pluginRegistry.defineProtocolPlugin({
+    id: 'ros1_master_bag',
+    name: '原生 ROS 1 Master / .bag v2.0',
+    protocol: 'XML-RPC / TCPROS / ROSBAG V2.0',
+    description: '零 rospy 依赖直连 ROS 1 Melodic/Noetic Master 并原生解析离线 .bag v2.0 数据包',
+    defaultUrl: 'http://127.0.0.1:11311',
+    bidirectional: false
   })
 }

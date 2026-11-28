@@ -180,6 +180,30 @@
           {{ item.label }}
         </button>
       </div>
+
+      <!-- 3DGS Splat Density Quick Selector (visible when 3DGS layer is active) -->
+      <div
+        v-if="isLayerOn('layer-gaussian-splats')"
+        class="vp-pill-group"
+        role="group"
+        aria-label="3DGS 高斯泼溅密度"
+      >
+        <span class="vp-field-label vp-gs-tag">3DGS</span>
+        <button
+          v-for="item in splatDensityPresets"
+          :key="item.count"
+          type="button"
+          class="vp-btn"
+          :class="{ 'is-accent': splatDensity === item.count }"
+          :disabled="updatingSplatDensity"
+          @click="selectSplatDensity(item.count)"
+        >
+          {{ item.label }}
+        </button>
+        <span class="vp-mono-val vp-gs-stat">
+          {{ formatCount(stats.splatCount) }} · {{ stats.splatSortMs.toFixed(1) }}ms
+        </span>
+      </div>
     </div>
 
     <!-- Floating Interaction Hint / Measurement Result HUD Chips -->
@@ -237,6 +261,12 @@
         </span>
         <span class="vp-hud-sep">·</span>
         <span class="vp-hud-badge">LOD L{{ octreeLod }}</span>
+        <template v-if="isLayerOn('layer-gaussian-splats')">
+          <span class="vp-hud-sep">·</span>
+          <span class="vp-hud-badge vp-hud-badge--blue">
+            3DGS {{ formatCount(stats.splatCount) }} splats · sort {{ stats.splatSortMs.toFixed(1) }}ms
+          </span>
+        </template>
         <template v-if="activeNavGoal">
           <span class="vp-hud-sep">·</span>
           <span class="vp-hud-badge vp-hud-badge--ok">
@@ -310,6 +340,8 @@ const navGoalActive = ref(false)
 const activeNavGoal = ref<NavGoal | null>(null)
 const gizmoMode = ref<GizmoMode>('off')
 const octreeLod = ref<0 | 1 | 2>(1)
+const splatDensity = ref<number>(2400)
+const updatingSplatDensity = ref(false)
 
 const stats = reactive<ViewportStats>({
   fps: 60,
@@ -318,8 +350,17 @@ const stats = reactive<ViewportStats>({
   liveScanPoints: 0,
   edlEnabled: true,
   edlStrength: 1.2,
-  cameraPreset: 'free'
+  cameraPreset: 'free',
+  splatCount: 0,
+  splatSortMs: 0,
+  splatCapacity: 16384
 })
+
+const splatDensityPresets: ReadonlyArray<{ count: number; label: string }> = [
+  { count: 2400, label: '2.4K' },
+  { count: 25000, label: '25K' },
+  { count: 100000, label: '100K' }
+]
 
 const cameraPresets: ReadonlyArray<{ id: CameraPreset; label: string }> = [
   { id: 'free', label: '自由' },
@@ -449,6 +490,16 @@ function selectOctreeLod(level: 0 | 1 | 2): void {
   void studioStream.setOctreeLod(level)
 }
 
+async function selectSplatDensity(count: number): Promise<void> {
+  splatDensity.value = count
+  updatingSplatDensity.value = true
+  try {
+    await studioStream.setGaussianSplatDensity(count)
+  } finally {
+    updatingSplatDensity.value = false
+  }
+}
+
 function onPointerDown(evt: PointerEvent): void {
   downX = evt.clientX
   downY = evt.clientY
@@ -503,6 +554,9 @@ onMounted(() => {
       stats.edlEnabled = next.edlEnabled
       stats.edlStrength = next.edlStrength
       stats.cameraPreset = next.cameraPreset
+      stats.splatCount = next.splatCount
+      stats.splatSortMs = next.splatSortMs
+      stats.splatCapacity = next.splatCapacity
     },
     onNavGoalUpdated: (goal) => {
       activeNavGoal.value = goal ? { ...goal } : null
@@ -680,6 +734,20 @@ onBeforeUnmount(() => {
   font-size: 10px;
   color: #cfd8e0;
   text-align: right;
+}
+
+.vp-gs-tag {
+  padding: 0 3px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #8aa0d8;
+}
+
+.vp-gs-stat {
+  min-width: auto;
+  padding: 0 4px;
+  color: #9bb8d3;
+  white-space: nowrap;
 }
 
 .vp-overlay-stack {
