@@ -1,0 +1,470 @@
+import { ref, shallowRef, type Ref, type ShallowRef } from 'vue'
+import type {
+  CameraRgbFrame,
+  DataSourceManifest,
+  ExtrinsicsConfig,
+  LiveScanFrame,
+  McapFileSummary,
+  PoseGraphPayload,
+  StudioStreamEvents,
+  TelemetryTimelinePayload,
+  TfBatch,
+  VoxelChunkDelta
+} from './types'
+
+export interface TimelineControlRequest {
+  action: 'play' | 'pause' | 'toggle' | 'seek' | 'step' | 'speed' | 'live' | 'mark'
+  cursor_ns?: number
+  delta_ns?: number
+  speed?: number
+  label?: string
+}
+
+export interface SourceSelectRequest {
+  source_id: string
+  url?: string
+  mcap_path?: string
+}
+
+export interface SimpleCarProxyOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
+  keepalive?: boolean
+}
+
+export const DEFAULT_EXTRINSICS: ExtrinsicsConfig = {
+  tx: 0.12,
+  ty: 0,
+  tz: -0.08,
+  roll_deg: 0,
+  pitch_deg: 0,
+  yaw_deg: 0,
+  fx: 240,
+  fy: 240,
+  cx: 160,
+  cy: 120
+}
+
+type EventHandler<K extends keyof StudioStreamEvents> = (payload: StudioStreamEvents[K]) => void
+
+const MAGIC_R = 0x52
+const MAGIC_S = 0x53
+const MAGIC_B = 0x42
+const MAGIC_1 = 0x31
+
+const MSG_VOXEL_CHUNK_DELTA = 0x01
+const MSG_LIVE_SCAN_POINTS = 0x02
+const MSG_TF_BATCH = 0x03
+const MSG_POSE_GRAPH = 0x04
+const MSG_CAMERA_RGB24 = 0x05
+const MSG_TELEMETRY_TIMELINE = 0x06
+
+class StudioBinaryClient {
+  readonly connected: Ref<boolean> = ref(false)
+  readonly wsRxFrames: Ref<number> = ref(0)
+  readonly wsRxBytesPerSec: Ref<number> = ref(0)
+  readonly latestTelemetry: Ref<TelemetryTimelinePayload | null> = ref(null)
+  readonly latestPoseGraph: Ref<PoseGraphPayload | null> = ref(null)
+  readonly latestCamera: ShallowRef<CameraRgbFrame | null> = shallowRef(null)
+  readonly latestScan: ShallowRef<LiveScanFrame | null> = shallowRef(null)
+  readonly latestTf: Ref<TfBatch | null> = ref(null)
+  readonly extrinsics: Ref<ExtrinsicsConfig> = ref({ ...DEFAULT_EXTRINSICS })
+  readonly selectedKeyframeId: Ref<number | null> = ref(null)
+
+  private ws: WebSocket | null = null
+  private shouldReconnect = false
+  private reconnectDelayMs = 500
+  private reconnectTimer: number | null = null
+  private bwTimer: number | null = null
+  private bytesInWindow = 0
+  private readonly decoder = new TextDecoder('utf-8')
+  private readonly listeners: {
+    [K in keyof StudioStreamEvents]: Set<EventHandler<K>>
+  } = {
+    voxelDelta: new Set(),
+    liveScan: new Set(),
+    tfBatch: new Set(),
+    poseGraph: new Set(),
+    cameraFrame: new Set(),
+    telemetry: new Set(),
+    connected: new Set()
+  }
+
+  on<K extends keyof StudioStreamEvents>(event: K, fn: EventHandler<K>): () => void {
+    this.listeners[event].add(fn)
+    return () => {
+      this.listeners[event].delete(fn)
+    }
+  }
+
+  private emit<K extends keyof StudioStreamEvents>(event: K, payload: StudioStreamEvents[K]): void {
+    const set = this.listeners[event]
+    if (set.size === 0) return
+    for (const handler of set) {
+      try {
+        handler(payload)
+      } catch (err) {
+        console.error(`[StudioStream] listener error on "${event}":`, err)
+      }
+    }
+  }
+
+  connect(customUrl?: string): void {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return
+    }
+    this.shouldReconnect = true
+    this.clearReconnectTimer()
+    this.startBandwidthSampler()
+
+    const url = customUrl ?? this.buildWsUrl()
+    try {
+      const ws = new WebSocket(url)
+      ws.binaryType = 'arraybuffer'
+      this.ws = ws
+
+      ws.onopen = () => {
+        this.reconnectDelayMs = 500
+        this.connected.value = true
+        this.emit('connected', true)
+        void this.fetchExtrinsics()
+      }
+
+      ws.onmessage = (evt: MessageEvent) => {
+        if (evt.data instanceof ArrayBuffer) {
+          this.handleBinaryFrame(evt.data)
+        } else if (evt.data instanceof Blob) {
+          void evt.data.arrayBuffer().then((buf) => this.handleBinaryFrame(buf))
+        }
+      }
+
+      ws.onerror = () => {
+        // Close event handles reconnect cleanly
+      }
+
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null
+        }
+        if (this.connected.value) {
+          this.connected.value = false
+          this.emit('connected', false)
+        }
+        this.wsRxBytesPerSec.value = 0
+        if (this.shouldReconnect) {
+          this.scheduleReconnect(customUrl)
+        }
+      }
+    } catch (err) {
+      console.error('[StudioStream] WebSocket open failed:', err)
+      if (this.shouldReconnect) {
+        this.scheduleReconnect(customUrl)
+      }
+    }
+  }
+
+  disconnect(): void {
+    this.shouldReconnect = false
+    this.clearReconnectTimer()
+    this.stopBandwidthSampler()
+    if (this.ws) {
+      const socket = this.ws
+      this.ws = null
+      socket.onclose = null
+      socket.onmessage = null
+      socket.onerror = null
+      socket.close()
+    }
+    if (this.connected.value) {
+      this.connected.value = false
+      this.emit('connected', false)
+    }
+    this.wsRxBytesPerSec.value = 0
+  }
+
+  private buildWsUrl(): string {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${protocol}//${window.location.host}/ws/bin`
+  }
+
+  private scheduleReconnect(customUrl?: string): void {
+    this.clearReconnectTimer()
+    const delay = this.reconnectDelayMs
+    this.reconnectDelayMs = Math.min(5000, Math.round(this.reconnectDelayMs * 1.7))
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null
+      if (this.shouldReconnect) {
+        this.connect(customUrl)
+      }
+    }, delay)
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+  }
+
+  private startBandwidthSampler(): void {
+    if (this.bwTimer !== null) return
+    this.bytesInWindow = 0
+    this.bwTimer = window.setInterval(() => {
+      this.wsRxBytesPerSec.value = this.bytesInWindow
+      this.bytesInWindow = 0
+    }, 1000)
+  }
+
+  private stopBandwidthSampler(): void {
+    if (this.bwTimer !== null) {
+      window.clearInterval(this.bwTimer)
+      this.bwTimer = null
+    }
+    this.bytesInWindow = 0
+  }
+
+  private handleBinaryFrame(buf: ArrayBuffer): void {
+    if (buf.byteLength < 20) return
+    const bytes = new Uint8Array(buf)
+    if (
+      bytes[0] !== MAGIC_R ||
+      bytes[1] !== MAGIC_S ||
+      bytes[2] !== MAGIC_B ||
+      bytes[3] !== MAGIC_1
+    ) {
+      return
+    }
+
+    this.bytesInWindow += buf.byteLength
+    this.wsRxFrames.value += 1
+
+    const view = new DataView(buf)
+    const msgType = view.getUint8(4)
+    const timestampNs = Number(view.getBigUint64(8, true))
+    const seq = view.getUint32(16, true)
+
+    switch (msgType) {
+      case MSG_VOXEL_CHUNK_DELTA: {
+        if (buf.byteLength < 32) return
+        const flags = view.getUint8(20)
+        const resetMap = (flags & 1) !== 0
+        const pointCount = view.getUint32(24, true)
+        const voxelSizeMm = view.getUint16(28, true)
+        const availableFloats = Math.floor((buf.byteLength - 32) / 4)
+        const floatLen = Math.min(pointCount * 4, availableFloats)
+        const xyzi = new Float32Array(buf, 32, floatLen)
+        const delta: VoxelChunkDelta = {
+          timestampNs,
+          seq,
+          resetMap,
+          voxelSizeMm,
+          pointCount: Math.floor(floatLen / 4),
+          xyzi
+        }
+        this.emit('voxelDelta', delta)
+        break
+      }
+
+      case MSG_LIVE_SCAN_POINTS: {
+        if (buf.byteLength < 32) return
+        const pointCount = view.getUint32(20, true)
+        const frameMode = (view.getUint8(24) === 1 ? 1 : 0) as 0 | 1
+        const availableFloats = Math.floor((buf.byteLength - 32) / 4)
+        const floatLen = Math.min(pointCount * 4, availableFloats)
+        const xyzi = new Float32Array(buf, 32, floatLen)
+        const scan: LiveScanFrame = {
+          timestampNs,
+          seq,
+          frameMode,
+          pointCount: Math.floor(floatLen / 4),
+          xyzi
+        }
+        this.latestScan.value = scan
+        this.emit('liveScan', scan)
+        break
+      }
+
+      case MSG_TF_BATCH: {
+        const parsed = this.decodeJsonPayload<Partial<TfBatch>>(bytes, 20)
+        if (!parsed) return
+        const batch: TfBatch = {
+          timestampNs: typeof parsed.timestampNs === 'number' ? parsed.timestampNs : timestampNs,
+          transforms: Array.isArray(parsed.transforms) ? parsed.transforms : []
+        }
+        this.latestTf.value = batch
+        this.emit('tfBatch', batch)
+        break
+      }
+
+      case MSG_POSE_GRAPH: {
+        const parsed = this.decodeJsonPayload<Partial<PoseGraphPayload>>(bytes, 20)
+        if (!parsed) return
+        const pg: PoseGraphPayload = {
+          timestampNs: typeof parsed.timestampNs === 'number' ? parsed.timestampNs : timestampNs,
+          nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+          edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+          gt_path: Array.isArray(parsed.gt_path) ? parsed.gt_path : [],
+          stats: parsed.stats ?? {
+            ate_rmse_m: 0,
+            ate_max_m: 0,
+            rpe_rmse_m: 0,
+            loop_closures: 0,
+            degeneracy: 0,
+            map_points: 0
+          }
+        }
+        this.latestPoseGraph.value = pg
+        this.emit('poseGraph', pg)
+        break
+      }
+
+      case MSG_CAMERA_RGB24: {
+        if (buf.byteLength < 32) return
+        const width = view.getUint32(20, true)
+        const height = view.getUint32(24, true)
+        const camSeq = view.getUint32(28, true)
+        const expected = width * height * 3
+        const available = Math.max(0, buf.byteLength - 32)
+        const rgb24 = new Uint8Array(buf, 32, Math.min(expected, available))
+        const frame: CameraRgbFrame = {
+          timestampNs,
+          seq: camSeq,
+          width,
+          height,
+          rgb24
+        }
+        this.latestCamera.value = frame
+        this.emit('cameraFrame', frame)
+        break
+      }
+
+      case MSG_TELEMETRY_TIMELINE: {
+        const parsed = this.decodeJsonPayload<Partial<TelemetryTimelinePayload>>(bytes, 20)
+        if (!parsed || !parsed.metrics) return
+        const payload: TelemetryTimelinePayload = {
+          timestampNs: typeof parsed.timestampNs === 'number' ? parsed.timestampNs : timestampNs,
+          source_id: parsed.source_id ?? 'slam_demo',
+          mode: parsed.mode === 'replay' ? 'replay' : 'live',
+          playing: parsed.playing ?? true,
+          speed: typeof parsed.speed === 'number' ? parsed.speed : 1,
+          cursor_ns: typeof parsed.cursor_ns === 'number' ? parsed.cursor_ns : 0,
+          start_ns: typeof parsed.start_ns === 'number' ? parsed.start_ns : 0,
+          end_ns: typeof parsed.end_ns === 'number' ? parsed.end_ns : 0,
+          marks: Array.isArray(parsed.marks) ? parsed.marks : [],
+          metrics: parsed.metrics,
+          entities: Array.isArray(parsed.entities) ? parsed.entities : []
+        }
+        this.latestTelemetry.value = payload
+        this.emit('telemetry', payload)
+        break
+      }
+
+      default:
+        break
+    }
+  }
+
+  private decodeJsonPayload<T>(bytes: Uint8Array, offset: number): T | null {
+    try {
+      const jsonText = this.decoder.decode(bytes.subarray(offset))
+      return JSON.parse(jsonText) as T
+    } catch (err) {
+      console.error('[StudioStream] Failed to parse JSON frame:', err)
+      return null
+    }
+  }
+
+  // ==================== REST Helpers ====================
+
+  async controlTimeline(req: TimelineControlRequest): Promise<Record<string, unknown> | null> {
+    return this.requestJson<Record<string, unknown>>('/api/timeline/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req)
+    })
+  }
+
+  async selectSource(req: SourceSelectRequest): Promise<Record<string, unknown> | null> {
+    return this.requestJson<Record<string, unknown>>('/api/sources/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req)
+    })
+  }
+
+  async saveExtrinsics(cfg: ExtrinsicsConfig): Promise<ExtrinsicsConfig | null> {
+    this.extrinsics.value = { ...cfg }
+    const res = await this.requestJson<ExtrinsicsConfig>('/api/calibration/extrinsics', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cfg)
+    })
+    if (res && typeof res.tx === 'number') {
+      this.extrinsics.value = { ...this.extrinsics.value, ...res }
+    }
+    return res
+  }
+
+  async fetchExtrinsics(): Promise<ExtrinsicsConfig | null> {
+    const res = await this.requestJson<ExtrinsicsConfig>('/api/calibration/extrinsics')
+    if (res && typeof res.tx === 'number') {
+      this.extrinsics.value = { ...DEFAULT_EXTRINSICS, ...res }
+    }
+    return res
+  }
+
+  async fetchSources(): Promise<DataSourceManifest[]> {
+    const res = await this.requestJson<DataSourceManifest[] | { sources?: DataSourceManifest[] }>(
+      '/api/sources'
+    )
+    if (Array.isArray(res)) return res
+    if (res && Array.isArray(res.sources)) return res.sources
+    return []
+  }
+
+  async fetchMcapList(): Promise<McapFileSummary[]> {
+    const res = await this.requestJson<McapFileSummary[] | { files?: McapFileSummary[] }>(
+      '/api/mcap/list'
+    )
+    if (Array.isArray(res)) return res
+    if (res && Array.isArray(res.files)) return res.files
+    return []
+  }
+
+  async proxySimpleCar(
+    endpoint: string,
+    body?: unknown,
+    opts?: SimpleCarProxyOptions
+  ): Promise<Record<string, unknown> | null> {
+    const method = opts?.method ?? (body !== undefined ? 'POST' : 'GET')
+    return this.requestJson<Record<string, unknown>>('/api/simplecar/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: opts?.keepalive ?? false,
+      body: JSON.stringify({
+        endpoint,
+        method,
+        body: body ?? null
+      })
+    })
+  }
+
+  async fetchSimpleCarState(): Promise<Record<string, unknown> | null> {
+    const direct = await this.requestJson<Record<string, unknown>>('/api/simplecar/state')
+    if (direct) return direct
+    return this.proxySimpleCar('/api/state', undefined, { method: 'GET' })
+  }
+
+  private async requestJson<T>(url: string, init?: RequestInit): Promise<T | null> {
+    try {
+      const resp = await fetch(url, init)
+      if (!resp.ok) return null
+      const text = await resp.text()
+      if (!text) return null
+      return JSON.parse(text) as T
+    } catch {
+      return null
+    }
+  }
+}
+
+export const studioStream = new StudioBinaryClient()

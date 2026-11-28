@@ -1,0 +1,297 @@
+// RoboStudio Design System — Ink + Serif Editorial Studio
+// Editorial palette tokens: solid matte surfaces, subtle borders, restrained typography.
+
+:root,
+html[data-theme='dark'] {
+  --bg: #0f1419;
+  --panel: #161d24;
+  --panel-soft: #1c252e;
+  --line: #26323c;
+  --line-strong: #34424e;
+  --text: #e8e8e8;
+  --text-soft: #a9b4bd;
+  --text-faint: #7d8a96;
+  --accent: #8899a6;
+  --accent-strong: #a5b3bf;
+  --signal-blue: #8aa0d8;
+  --signal-ok: #7fb08e;
+  --signal-warn: #c9a75f;
+  --signal-danger: #d98a8a;
+
+  --surface-hover: rgba(136, 153, 166, 0.12);
+  --surface-active: rgba(138, 160, 216, 0.14);
+  --scrim: rgba(15, 20, 25, 0.68);
+  --shadow-elevated: 0 8px 18px rgba(15, 20, 25, 0.44);
+  --focus-ring: 0 0 0 2px rgba(138, 160, 216, 0.55);
+
+  --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', system-ui, sans-serif;
+  --serif: 'Newsreader', Georgia, 'Songti SC', 'Noto Serif SC', 'Times New Roman', serif;
+  --mono: 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+}
+
+html[data-theme='light'] {
+  --bg: #f4f6f8;
+  --panel: #fdfdfd;
+  --panel-soft: #eef1f4;
+  --line: #e3e7ec;
+  --line-strong: #cfd5dd;
+  --text: #1a1a1a;
+  --text-soft: #4d4d4d;
+  --text-faint: #757575;
+  --accent: #36454f;
+  --accent-strong: #232e36;
+  --signal-blue: #5c7cba;
+  --signal-ok: #3e7c55;
+  --signal-warn: #8f6a20;
+  --signal-danger: #b14a4a;
+
+  --surface-hover: rgba(54, 69, 79, 0.08);
+  --surface-active: rgba(92, 124, 186, 0.12);
+  --scrim: rgba(26, 34, 42, 0.34);
+  --shadow-elevated: 0 8px 18px rgba(26, 34, 42, 0.14);
+  --focus-ring: 0 0 0 2px rgba(92, 124, 186, 0.5);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: var(--sans);
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+// Compact IDE scrollbars
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
+}
+
+// Shared editorial studio controls
+.rs-mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.rs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--panel-soft);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--accent);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  &.rs-btn--primary {
+    border-color: var(--signal-blue);
+    background: var(--surface-active);
+    color: var(--text);
+
+    &:hover:not(:disabled) {
+      border-color: var(--signal-blue);
+      background: rgba(138, 160, 216, 0.24);
+    }
+  }
+
+  &.rs-btn--ok {
+    border-color: var(--signal-ok);
+    color: var(--signal-ok);
+  }
+
+  &.rs-btn--danger {
+    border-color: var(--signal-danger);
+    color: var(--signal-danger);
+
+    &:hover:not(:disabled) {
+      background: rgba(217, 138, 138, 0.14);
+    }
+  }
+
+  &.rs-btn--ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-soft);
+
+    &:hover:not(:disabled) {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+  }
+}
+
+.rs-input {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.2;
+
+  &::placeholder {
+    color: var(--text-faint);
+  }
+}
+
+.rs-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--panel-soft);
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+
+  &.rs-badge--ok {
+    border-color: var(--signal-ok);
+    color: var(--signal-ok);
+  }
+
+  &.rs-badge--blue {
+    border-color: var(--signal-blue);
+    color: var(--signal-blue);
+  }
+
+  &.rs-badge--warn {
+    border-color: var(--signal-warn);
+    color: var(--signal-warn);
+  }
+
+  &.rs-badge--danger {
+    border-color: var(--signal-danger);
+    color: var(--signal-danger);
+  }
+}
+
+.rs-section-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.rs-status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex-shrink: 0;
+
+  &.is-live {
+    background: var(--signal-ok);
+    animation: rs-dot-pulse 2.4s ease-in-out infinite;
+  }
+
+  &.is-warn {
+    background: var(--signal-warn);
+  }
+
+  &.is-danger {
+    background: var(--signal-danger);
+  }
+}
+
+@keyframes rs-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

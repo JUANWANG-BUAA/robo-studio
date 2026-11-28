@@ -1,0 +1,5 @@
+/target
+/studio-web/node_modules
+/studio-web/dist
+.DS_Store
+*.log

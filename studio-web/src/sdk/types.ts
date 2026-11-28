@@ -1,0 +1,258 @@
+import type { Component } from 'vue'
+import type * as THREE from 'three'
+
+// ==================== RSB1 Binary Stream Data Structures ====================
+
+export interface VoxelChunkDelta {
+  timestampNs: number
+  seq: number
+  resetMap: boolean
+  voxelSizeMm: number
+  pointCount: number
+  /** Packed Float32Array [x, y, z, intensity, ...] in meters (ROS Z-up) */
+  xyzi: Float32Array
+}
+
+export interface LiveScanFrame {
+  timestampNs: number
+  seq: number
+  /** 0 = world frame, 1 = sensor/base_link frame */
+  frameMode: 0 | 1
+  pointCount: number
+  /** Packed Float32Array [x, y, z, intensity, ...] */
+  xyzi: Float32Array
+}
+
+export interface TfTransform {
+  parent: string
+  child: string
+  t: [number, number, number]
+  q: [number, number, number, number] // [x, y, z, w]
+}
+
+export interface TfBatch {
+  timestampNs: number
+  transforms: TfTransform[]
+}
+
+export interface PoseGraphNode {
+  id: number
+  ts_ns: number
+  x: number
+  y: number
+  z: number
+  yaw: number
+  cov: [number, number, number] // 1-sigma std dev [sx, sy, sz] in meters
+  ate_m: number
+}
+
+export interface PoseGraphEdge {
+  from: number
+  to: number
+  kind: 'odom' | 'loop' | 'gps'
+  residual: number
+}
+
+export interface PoseGraphStats {
+  ate_rmse_m: number
+  ate_max_m: number
+  rpe_rmse_m: number
+  loop_closures: number
+  degeneracy: number
+  map_points: number
+}
+
+export interface PoseGraphPayload {
+  timestampNs: number
+  nodes: PoseGraphNode[]
+  edges: PoseGraphEdge[]
+  gt_path: [number, number, number][]
+  stats: PoseGraphStats
+}
+
+export interface CameraRgbFrame {
+  timestampNs: number
+  seq: number
+  width: number
+  height: number
+  rgb24: Uint8Array
+}
+
+export interface TimelineMark {
+  ts_ns: number
+  label: string
+  kind: 'loop' | 'mark' | 'warn'
+}
+
+export interface StudioMetrics {
+  scan_hz: number
+  camera_fps: number
+  map_voxels: number
+  degeneracy: number
+  ate_rmse_m: number
+  rpe_rmse_m: number
+  odom_x: number
+  odom_y: number
+  odom_z: number
+  yaw_deg: number
+  lift_mm: number
+  gimbal_yaw: number
+  gimbal_pitch: number
+  gimbal_roll: number
+  battery_soc: number
+  battery_v: number
+  speed_mps: number
+  steering_deg: number
+}
+
+export interface EntitySummary {
+  path: string
+  kind: string
+  rate_hz: number
+  count: number
+}
+
+export interface TelemetryTimelinePayload {
+  timestampNs: number
+  source_id: string
+  mode: 'live' | 'replay'
+  playing: boolean
+  speed: number
+  cursor_ns: number
+  start_ns: number
+  end_ns: number
+  marks: TimelineMark[]
+  metrics: StudioMetrics
+  entities: EntitySummary[]
+}
+
+export interface ExtrinsicsConfig {
+  tx: number
+  ty: number
+  tz: number
+  roll_deg: number
+  pitch_deg: number
+  yaw_deg: number
+  fx: number
+  fy: number
+  cx: number
+  cy: number
+}
+
+export interface DataSourceManifest {
+  id: string
+  name: string
+  protocol: string
+  description: string
+  capabilities: string[]
+  status: 'active' | 'available' | 'stub'
+  default_url?: string
+}
+
+export interface McapFileSummary {
+  name: string
+  path: string
+  size_bytes: number
+  message_count: number
+  duration_s: number
+  topics: string[]
+}
+
+// ==================== Studio Plugin SDK Contracts ====================
+
+export interface PanelPluginManifest {
+  id: string
+  title: string
+  category: '3D' | 'SLAM' | 'Calibration' | 'Telemetry' | 'Control' | 'System'
+  description: string
+  icon: string
+  entityPaths?: string[]
+  defaultTitle?: string
+  component: Component
+}
+
+export interface SceneLayerContext {
+  scene: THREE.Scene
+  camera: THREE.PerspectiveCamera
+  renderer: THREE.WebGLRenderer
+  requestRender: () => void
+}
+
+export interface SceneLayerPlugin {
+  id: string
+  name: string
+  entityPath: string
+  description: string
+  defaultVisible: boolean
+  /** Called once when the 3D engine initializes */
+  mount(ctx: SceneLayerContext): void
+  setVisible(visible: boolean): void
+  isVisible(): boolean
+  onVoxelDelta?(delta: VoxelChunkDelta): void
+  onLiveScan?(scan: LiveScanFrame): void
+  onTfBatch?(tf: TfBatch): void
+  onPoseGraph?(pg: PoseGraphPayload): void
+  onCameraFrame?(cam: CameraRgbFrame): void
+  onMetrics?(metrics: StudioMetrics): void
+  /** Optional per-frame tick */
+  update?(dtSec: number): void
+  /** Optional slice & shader uniform updates */
+  setClipZ?(zMin: number, zMax: number): void
+  setColorMode?(mode: 'height' | 'intensity' | 'time'): void
+  setPointSize?(px: number): void
+  dispose(): void
+}
+
+export interface ProtocolPluginManifest {
+  id: string
+  name: string
+  protocol: string
+  description: string
+  defaultUrl?: string
+  bidirectional: boolean
+}
+
+// ==================== Docking Layout AST ====================
+
+export type DockNode = DockSplitNode | DockLeafNode
+
+export interface DockSplitNode {
+  type: 'split'
+  id: string
+  direction: 'row' | 'column'
+  /** Normalized ratios summing to 1 */
+  sizes: number[]
+  children: DockNode[]
+}
+
+export interface DockLeafNode {
+  type: 'leaf'
+  id: string
+  tabs: DockTabItem[]
+  activeTabId: string
+}
+
+export interface DockTabItem {
+  id: string
+  pluginId: string
+  title?: string
+}
+
+export interface WorkspacePreset {
+  id: string
+  name: string
+  description: string
+  layout: DockNode
+}
+
+// ==================== Studio Binary Client Event Bus Interface ====================
+
+export interface StudioStreamEvents {
+  voxelDelta: VoxelChunkDelta
+  liveScan: LiveScanFrame
+  tfBatch: TfBatch
+  poseGraph: PoseGraphPayload
+  cameraFrame: CameraRgbFrame
+  telemetry: TelemetryTimelinePayload
+  connected: boolean
+}

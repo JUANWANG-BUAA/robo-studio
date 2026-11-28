@@ -1,0 +1,9 @@
+[package]
+name = "rs-adapters"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rs-core = { path = "../rs-core" }
+serde.workspace = true
+serde_json.workspace = true
