@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use rs_adapters::slam_demo::{MAX_SPLAT_COUNT, MIN_SPLAT_COUNT, SPLAT_STREAM_CHUNK_SIZE};
+use rs_core::ik::solve_ik_so101;
 use rs_core::octree::OctreeLodMap;
 use rs_core::stl_mesh::{get_builtin_stl, list_builtin_stl_assets};
 use rs_core::wire::{
@@ -90,6 +91,73 @@ pub(crate) fn handle_set_joints(stream: &mut TcpStream, body: &[u8], app: &Arc<A
         app.ws_hub.broadcast_binary(frame);
     }
     send_json(stream, 200, &json!({ "ok": true, "joint_states": js }));
+}
+
+#[derive(Debug, Deserialize)]
+struct RobotIkBody {
+    target: [f32; 3],
+    #[serde(default)]
+    seed_joints: Option<Vec<f32>>,
+    #[serde(default)]
+    max_iters: Option<usize>,
+}
+
+pub(crate) fn handle_robot_ik(stream: &mut TcpStream, body: &[u8], app: &Arc<AppState>) {
+    let parsed: RobotIkBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return send_err(stream, 400, format!("invalid robot IK JSON: {e}")),
+    };
+    if !parsed.target.iter().all(|v| v.is_finite()) {
+        return send_err(stream, 400, "IK target coordinates must be finite");
+    }
+
+    let (sol, frames, js) = {
+        let mut rt = app.runtime.lock().unwrap();
+        let mut seed = [0.0f32; 6];
+        if let Some(ref provided) = parsed.seed_joints {
+            for (dst, src) in seed.iter_mut().zip(provided.iter()) {
+                if src.is_finite() {
+                    *dst = *src;
+                }
+            }
+        } else if let Some((_, ref latest)) = rt.store.latest_joint_states {
+            for (dst, src) in seed.iter_mut().zip(latest.positions.iter()) {
+                if src.is_finite() {
+                    *dst = *src;
+                }
+            }
+        }
+
+        let max_iters = parsed.max_iters.unwrap_or(60).clamp(5, 200);
+        let sol = solve_ik_so101(parsed.target, &seed, max_iters);
+        let ev = rt
+            .adapter
+            .set_joint_targets(sol.joints.to_vec(), Some(sol.names.clone()));
+        let frames = ev.map_or_else(Vec::new, |e| apply_events_to_store(&mut rt.store, vec![e]));
+        let js = rt.store.latest_joint_states.as_ref().map(|(_, p)| p.clone());
+        (sol, frames, js)
+    };
+
+    for frame in &frames {
+        app.ws_hub.broadcast_binary(frame);
+    }
+
+    send_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "joints": sol.joints,
+            "names": sol.names,
+            "achieved_ee": sol.achieved_ee,
+            "target_ee": sol.target_ee,
+            "pos_error_mm": sol.pos_error_mm,
+            "iterations": sol.iterations,
+            "converged": sol.converged,
+            "manipulability": sol.manipulability,
+            "joint_states": js,
+        }),
+    );
 }
 
 pub(crate) fn handle_get_nav_goal(stream: &mut TcpStream, app: &Arc<AppState>) {

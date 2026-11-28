@@ -5,6 +5,7 @@ import type {
   DiyAlertEntry,
   ExtrinsicsConfig,
   GaussianSplatBatch,
+  IkSolution,
   JointStatesPayload,
   LiveScanFrame,
   PoseGraphPayload,
@@ -63,6 +64,7 @@ class StudioBinaryClient {
   readonly latestVla: Ref<VlaVlmOverlayPayload | null> = ref(null)
   readonly latestCompressedCams: ShallowRef<Record<number, CompressedVideoFrame>> = shallowRef({})
   readonly latestJointStates: Ref<JointStatesPayload | null> = ref(null)
+  readonly latestIkSolution: Ref<IkSolution | null> = ref(null)
   readonly latestGaussianSplats: ShallowRef<GaussianSplatBatch | null> = shallowRef(null)
   readonly activeUrdfPreset: Ref<UrdfPresetId> = ref('so101_mesh')
   readonly activeUrdfXml: Ref<string | null> = ref(null)
@@ -132,8 +134,20 @@ class StudioBinaryClient {
   readonly fetchRos1Status = studioApi.fetchRos1Status.bind(studioApi)
   readonly connectRos1Master = studioApi.connectRos1Master.bind(studioApi)
   readonly loadRos1DemoBag = studioApi.loadRos1DemoBag.bind(studioApi)
+  readonly subscribeRos1Topic = studioApi.subscribeRos1Topic.bind(studioApi)
   readonly fetchSignals = studioApi.fetchSignals.bind(studioApi)
   readonly ingestScalars = studioApi.ingestScalars.bind(studioApi)
+
+  async solveRobotIk(
+    target: [number, number, number],
+    seedJoints?: number[]
+  ): Promise<IkSolution> {
+    const res = await studioApi.solveRobotIk(target, seedJoints)
+    if (res.ok) {
+      this.latestIkSolution.value = res
+    }
+    return res
+  }
 
   on<K extends keyof StudioStreamEvents>(event: K, fn: EventHandler<K>): () => void {
     this.listeners[event].add(fn)

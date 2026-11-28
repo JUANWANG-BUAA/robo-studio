@@ -319,10 +319,29 @@ fn engine_tick_loop(app: Arc<AppState>) {
         let dt = now.duration_since(last).as_secs_f64().clamp(0.005, 0.25);
         last = now;
 
+        let (ros1_pts, ros1_scalars) = app.ros1_bridge.drain_live_events();
         let frames = {
             let mut rt = app.runtime.lock().unwrap();
             let events = rt.adapter.tick(dt);
-            apply_events_to_store(&mut rt.store, events)
+            let mut out = apply_events_to_store(&mut rt.store, events);
+            if !ros1_scalars.is_empty() {
+                let t_s = rt.store.telemetry.cursor_ns as f64 / 1e9;
+                for (name, val) in ros1_scalars {
+                    rt.store.signals.push(&name, t_s, val);
+                    rt.store.custom_numeric_series.insert(name, val);
+                }
+            }
+            if !ros1_pts.is_empty() {
+                let ts_ns = rt.store.telemetry.cursor_ns;
+                let seq = rt.store.next_seq();
+                out.push(rs_core::wire::encode_live_scan_points(ts_ns, seq, 0, &ros1_pts));
+                rt.store.latest_scan = Some(CachedLiveScan {
+                    timestamp_ns: ts_ns,
+                    frame_mode: 0,
+                    points: ros1_pts,
+                });
+            }
+            out
         };
         for frame in &frames {
             app.ws_hub.broadcast_binary(frame);

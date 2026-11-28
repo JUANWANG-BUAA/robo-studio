@@ -6,18 +6,18 @@ Built in **Rust + WebGL2 (Three.js + Web Workers + WebCodecs) + Vue 3 + TypeScri
 
 ---
 
-## Core Capabilities (v0.5)
+## Core Capabilities (v0.6)
 
-- **120 FPS WebGL2 3D Viewport**
+- **120 FPS WebGL2 3D Viewport & Interactive Robotics Tools**
   - Two-Pass **Eye-Dome Lighting (EDL)** depth shading over a **2,000,000-point GPU VBO**
   - **3-Level Spatial Octree LOD Pyramid** (`0.60m / 0.25m / 0.08m`; 2M points ingested in `~0.14s`)
   - **500K-Splat 3D Gaussian Splatting (`3DGS`)** instanced WebGL2 renderer with **Web Worker 16-bit counting/radix depth sorting** (`~0.3 ms` for 25K splats) and **Degree-1 Spherical Harmonics (SH)** view-dependent lighting
-  - **Articulated URDF Model Layer** with real 3D CAD mesh loading (**STL / OBJ / DAE / GLB** + `package://` resolver + 9 built-in procedural Binary STL meshes for `SO-101 Pro` & `SimpleCar` + custom mesh upload)
-  - Interactive **3D `TransformControls` Gizmo** (live sensor extrinsics & end-effector targets) + **2D Nav Goal**
+  - **Articulated URDF Model Layer + MoveIt2-Style Live 6-DoF DLS Inverse Kinematics (`IK`)**: real 3D CAD meshes (**STL / OBJ / DAE / GLB** + `package://` resolver + 9 procedural Binary STL meshes) + analytical Jacobian Levenberg–Marquardt DLS solver (`POST /api/robot/ik`) bound directly to 3D `TransformControls` EE Gizmo drag (`< 2 mm` convergence, Yoshikawa manipulability readout)
+  - **3D Space Measurement Ruler (`Δd / Δxy / Δz / θ`) & Interactive 3D Box Annotation Layer** (`car` / `pedestrian` / `obstacle` / `grasp_target` with 1-click **JSON / KITTI** dataset export) + **2D Nav Goal**
 - **Production-Grade ROS 2 & ROS 1 Dual-Stack Interoperability (Zero C / Zero ROS Install Needed)**
   - **Out-of-Core Streaming MCAP Disk Indexer + Bounded LRU Chunk Cache**: `O(1)` tail-footer/summary indexing & `O(log N)` timestamp seek over multi-GB `zstd` / `lz4` compressed MCAP bags with bounded RAM (`max_cached_chunks = 8`), plus **Dynamic ROS 2 `.msg` Schema Reflection CDR Codec**
   - **Industrial Native RTPS 2.3 / DDS UDP Listener**: FastDDS / CycloneDDS discovery (`239.255.0.1:7400 + 250*domain_id`), **`DATA_FRAG (0x16)` >64KB out-of-order multi-fragment reassembly**, and **`HEARTBEAT (0x07)` / `ACKNACK (0x06)`** reliability — plus **Zenoh REST/SSE Bridge**
-  - **ROS 1 Offline & Live**: Pure-Rust **ROS 1 `.bag` v2.0** reader (uncompressed & `lz4` chunks + dynamic ROS 1 `.msg` decode) + **ROS 1 Master XML-RPC & TCPROS** bridge
+  - **ROS 1 Offline & Live**: Pure-Rust **ROS 1 `.bag` v2.0** reader (uncompressed & `lz4` chunks + dynamic ROS 1 `.msg` decode) + **ROS 1 Master XML-RPC & Live TCPROS Topic Streaming Subscriber** (`requestTopic` + continuous TCP frame decode into 3D & SignalBus)
   - **Open Datasets**: Zero-copy local opener & drag-and-drop for **PCD v0.7** (`ascii` / `binary` / LZF `binary_compressed`), **PLY** (point clouds & 3DGS), **KITTI `.bin` + SE(3)**, and **TUM 6-DoF** (with Horn SE(3) alignment & ATE/RPE metrics)
 - **Zero-Transcode Hardware Video, VLA/VLM & Episode Data Loop**
   - **Dual-Codec 2×2 Multi-Camera Mosaic**: Baseline JPEG (`createImageBitmap`) **and** **WebCodecs `VideoDecoder` Hardware H.264/H.265** supporting both **IDR (`key`) and P/B (`delta`)** frames with automatic SPS/PPS caching, late-joiner keyframe sync, and zero-transcode `POST /api/ingest/video` passthrough

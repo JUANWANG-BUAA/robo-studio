@@ -1,139 +1,18 @@
-//! Native Pure-Std ROS 1 Master XML-RPC + TCPROS Client (`ros1_bridge`).
-//!
-//! Zero external `rospy`/`roscpp`/HTTP/XML dependencies — uses `std::net::TcpStream` directly:
-//! - Calls `getSystemState` and `getTopicTypes` via HTTP/1.1 `POST /RPC2` (`Content-Type: text/xml`)
-//!   against any ROS 1 Master URI (e.g., `http://127.0.0.1:11311`) with a tight 600ms timeout so
-//!   offline ROS Masters fail fast cleanly without blocking the server.
-//! - Implements pure-std TCPROS connection header serialization/deserialization
-//!   (`encode_tcpros_header` / `decode_tcpros_header` / `read_tcpros_header`).
-//! - Exposes thread-safe [`Ros1BridgeService`] tracking live discovery state and loaded `.bag` files.
+//! Pure-std HTTP/1.1 + XML-RPC client & recursive `<methodResponse>` parser
+//! for ROS 1 Master (`getSystemState`, `getTopicTypes`, `lookupNode`) and Slave
+//! (`requestTopic`) APIs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use super::{Ros1TopicInfo, XMLRPC_TIMEOUT};
 
-pub const DEFAULT_ROS1_MASTER_URI: &str = "http://127.0.0.1:11311";
-const XMLRPC_TIMEOUT: Duration = Duration::from_millis(600);
 const MAX_XMLRPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TCPROS_HEADER_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ros1TopicInfo {
-    pub topic: String,
-    pub msg_type: String,
-    #[serde(default)]
-    pub publishers: Vec<String>,
-    #[serde(default)]
-    pub subscribers: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ros1Status {
-    pub master_uri: String,
-    pub connected: bool,
-    pub mode: String,
-    pub nodes: Vec<String>,
-    pub topics: Vec<Ros1TopicInfo>,
-    pub bags_loaded: usize,
-    pub last_error: Option<String>,
-    pub demo_mode: bool,
-}
-
-// ---------------------------------------------------------------------------
-// Pure-Std TCPROS Connection Header Codec
-// ---------------------------------------------------------------------------
-
-/// Encodes a TCPROS connection header:
-/// `4-byte LE total_body_len` followed by repeated `(4-byte LE field_len + "key=value")`.
-pub fn encode_tcpros_header(fields: &[(&str, &str)]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for (k, v) in fields {
-        let len = (k.len() + 1 + v.len()) as u32;
-        body.extend_from_slice(&len.to_le_bytes());
-        body.extend_from_slice(k.as_bytes());
-        body.push(b'=');
-        body.extend_from_slice(v.as_bytes());
-    }
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
-}
-
-/// Decodes a TCPROS connection header frame from a byte slice.
-pub fn decode_tcpros_header(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
-    if bytes.len() < 4 {
-        return Err("TCPROS header too short (< 4 bytes)".to_string());
-    }
-    let total_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if total_len > MAX_TCPROS_HEADER_BYTES {
-        return Err(format!("TCPROS header length {total_len} exceeds limit"));
-    }
-    if bytes.len() < 4 + total_len {
-        return Err(format!(
-            "TCPROS header truncated: expected {} body bytes, got {}",
-            total_len,
-            bytes.len() - 4
-        ));
-    }
-    parse_tcpros_body(&bytes[4..4 + total_len])
-}
-
-/// Reads and decodes a TCPROS connection header directly from any `Read` stream.
-pub fn read_tcpros_header<R: Read>(reader: &mut R) -> Result<BTreeMap<String, String>, String> {
-    let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .map_err(|e| format!("TCPROS header len read failed: {e}"))?;
-    let total_len = u32::from_le_bytes(len_buf) as usize;
-    if total_len > MAX_TCPROS_HEADER_BYTES {
-        return Err(format!("TCPROS header length {total_len} exceeds limit"));
-    }
-    let mut body = vec![0u8; total_len];
-    reader
-        .read_exact(&mut body)
-        .map_err(|e| format!("TCPROS header body read failed: {e}"))?;
-    parse_tcpros_body(&body)
-}
-
-fn parse_tcpros_body(body: &[u8]) -> Result<BTreeMap<String, String>, String> {
-    let mut map = BTreeMap::new();
-    let mut pos = 0usize;
-    while pos < body.len() {
-        if pos + 4 > body.len() {
-            return Err(format!("TCPROS field length truncated at offset {pos}"));
-        }
-        let field_len =
-            u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
-        pos += 4;
-        if pos + field_len > body.len() {
-            return Err(format!(
-                "TCPROS field truncated at offset {pos} (need {field_len}, remain {})",
-                body.len().saturating_sub(pos)
-            ));
-        }
-        let raw = &body[pos..pos + field_len];
-        pos += field_len;
-        let Some(eq) = raw.iter().position(|&b| b == b'=') else {
-            return Err("TCPROS field missing '=' separator".to_string());
-        };
-        let key = String::from_utf8_lossy(&raw[..eq]).into_owned();
-        let val = String::from_utf8_lossy(&raw[eq + 1..]).into_owned();
-        map.insert(key, val);
-    }
-    Ok(map)
-}
-
-// ---------------------------------------------------------------------------
-// Pure-Std HTTP/1.1 + XML-RPC Client for ROS 1 Master
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-enum XmlRpcValue {
+pub(super) enum XmlRpcValue {
     String(String),
     Int(i64),
     Bool(bool),
@@ -142,21 +21,21 @@ enum XmlRpcValue {
 }
 
 impl XmlRpcValue {
-    fn as_str(&self) -> Option<&str> {
+    pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             XmlRpcValue::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_i64(&self) -> Option<i64> {
+    pub(super) fn as_i64(&self) -> Option<i64> {
         match self {
             XmlRpcValue::Int(n) => Some(*n),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[XmlRpcValue]> {
+    pub(super) fn as_array(&self) -> Option<&[XmlRpcValue]> {
         match self {
             XmlRpcValue::Array(a) => Some(a.as_slice()),
             _ => None,
@@ -164,10 +43,10 @@ impl XmlRpcValue {
     }
 }
 
-fn parse_master_uri(uri: &str) -> Result<(String, u16, String), String> {
+fn parse_http_uri(uri: &str) -> Result<(String, u16, String), String> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
-        return Err("ROS 1 master_uri must not be empty".to_string());
+        return Err("ROS 1 XML-RPC URI must not be empty".to_string());
     }
     let rest = trimmed
         .strip_prefix("http://")
@@ -186,13 +65,13 @@ fn parse_master_uri(uri: &str) -> Result<(String, u16, String), String> {
         Some((h, p_str)) if !h.is_empty() => {
             let port = p_str
                 .parse::<u16>()
-                .map_err(|_| format!("invalid ROS 1 master port in '{uri}'"))?;
+                .map_err(|_| format!("invalid ROS 1 port in '{uri}'"))?;
             (h.to_string(), port)
         }
         _ => (host_port.to_string(), 11311),
     };
     if host.is_empty() {
-        return Err(format!("missing host in master_uri '{uri}'"));
+        return Err(format!("missing host in URI '{uri}'"));
     }
     Ok((host, port, clean_path))
 }
@@ -251,40 +130,70 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn xmlrpc_call(
-    master_uri: &str,
+fn encode_xmlrpc_value(val: &XmlRpcValue, out: &mut String) {
+    out.push_str("<value>");
+    match val {
+        XmlRpcValue::String(s) => {
+            out.push_str("<string>");
+            out.push_str(&xml_escape(s));
+            out.push_str("</string>");
+        }
+        XmlRpcValue::Int(n) => {
+            out.push_str(&format!("<int>{n}</int>"));
+        }
+        XmlRpcValue::Bool(b) => {
+            out.push_str(if *b { "<boolean>1</boolean>" } else { "<boolean>0</boolean>" });
+        }
+        XmlRpcValue::Double(d) => {
+            out.push_str(&format!("<double>{d}</double>"));
+        }
+        XmlRpcValue::Array(items) => {
+            out.push_str("<array><data>");
+            for item in items {
+                encode_xmlrpc_value(item, out);
+            }
+            out.push_str("</data></array>");
+        }
+    }
+    out.push_str("</value>");
+}
+
+pub(super) fn xmlrpc_call_params(
+    endpoint_uri: &str,
     method: &str,
-    caller_id: &str,
+    params: &[XmlRpcValue],
     timeout: Duration,
 ) -> Result<XmlRpcValue, String> {
-    let (host, port, path) = parse_master_uri(master_uri)?;
+    let (host, port, path) = parse_http_uri(endpoint_uri)?;
     let addrs: Vec<_> = (host.as_str(), port)
         .to_socket_addrs()
-        .map_err(|e| format!("failed to resolve ROS 1 master '{host}:{port}': {e}"))?
+        .map_err(|e| format!("failed to resolve ROS 1 endpoint '{host}:{port}': {e}"))?
         .collect();
     let sock_addr = *addrs
         .first()
         .ok_or_else(|| format!("no socket address resolved for '{host}:{port}'"))?;
 
     let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| format!("ROS 1 master connect to {host}:{port} failed: {e}"))?;
+        .map_err(|e| format!("ROS 1 XML-RPC connect to {host}:{port} failed: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_nodelay(true);
 
-    let xml_body = format!(
-        "<?xml version=\"1.0\"?>\
-         <methodCall>\
-         <methodName>{}</methodName>\
-         <params><param><value><string>{}</string></value></param></params>\
-         </methodCall>",
-        xml_escape(method),
-        xml_escape(caller_id)
-    );
+    let mut xml_body = String::with_capacity(256);
+    xml_body.push_str("<?xml version=\"1.0\"?><methodCall><methodName>");
+    xml_body.push_str(&xml_escape(method));
+    xml_body.push_str("</methodName><params>");
+    for p in params {
+        xml_body.push_str("<param>");
+        encode_xmlrpc_value(p, &mut xml_body);
+        xml_body.push_str("</param>");
+    }
+    xml_body.push_str("</params></methodCall>");
+
     let http_req = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host}:{port}\r\n\
-         User-Agent: RoboStudio-ROS1/0.4\r\n\
+         User-Agent: RoboStudio-ROS1/0.6\r\n\
          Content-Type: text/xml\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n\
@@ -325,7 +234,7 @@ fn xmlrpc_call(
     let hdr_end = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response from ROS 1 master".to_string())?;
+        .ok_or_else(|| "malformed HTTP response from ROS 1 endpoint".to_string())?;
     let hdr_str = String::from_utf8_lossy(&resp[..hdr_end]);
     let status_line = hdr_str.lines().next().unwrap_or("");
     let status_code = status_line
@@ -335,7 +244,7 @@ fn xmlrpc_call(
         .unwrap_or(0);
     if !(200..300).contains(&status_code) {
         return Err(format!(
-            "ROS 1 master returned HTTP {status_code} for {method}"
+            "ROS 1 endpoint returned HTTP {status_code} for {method}"
         ));
     }
 
@@ -350,6 +259,20 @@ fn xmlrpc_call(
     };
     let xml_str = String::from_utf8_lossy(&body_bytes);
     parse_xmlrpc_method_response(&xml_str)
+}
+
+fn xmlrpc_call(
+    master_uri: &str,
+    method: &str,
+    caller_id: &str,
+    timeout: Duration,
+) -> Result<XmlRpcValue, String> {
+    xmlrpc_call_params(
+        master_uri,
+        method,
+        &[XmlRpcValue::String(caller_id.to_string())],
+        timeout,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -433,12 +356,9 @@ impl<'a> XmlCursor<'a> {
         }
         self.skip_ws();
         if !self.rest().starts_with('<') {
-            // Bare string value inside <value>...</value>
             let text = self.read_text_until_close("value")?;
             return Ok(XmlRpcValue::String(text));
         }
-
-        // Check for immediate </value> (empty string)
         if self.rest().starts_with("</value>") {
             self.pos += "</value>".len();
             return Ok(XmlRpcValue::String(String::new()));
@@ -466,8 +386,7 @@ impl<'a> XmlCursor<'a> {
                 } else {
                     self.read_text_until_close(&tag)?
                 };
-                let n = txt.trim().parse::<i64>().unwrap_or(0);
-                XmlRpcValue::Int(n)
+                XmlRpcValue::Int(txt.trim().parse::<i64>().unwrap_or(0))
             }
             "boolean" => {
                 let txt = if is_self_close {
@@ -488,7 +407,6 @@ impl<'a> XmlCursor<'a> {
             "array" => {
                 let mut items = Vec::new();
                 if !is_self_close {
-                    // Find <data> ... </data> then </array>
                     loop {
                         self.skip_ws();
                         if self.rest().is_empty() {
@@ -533,7 +451,6 @@ impl<'a> XmlCursor<'a> {
             }
         };
 
-        // Consume closing </value>
         self.skip_ws();
         if let Some(idx) = self.rest().find("</value>") {
             self.pos += idx + "</value>".len();
@@ -544,7 +461,7 @@ impl<'a> XmlCursor<'a> {
 
 fn parse_xmlrpc_method_response(xml: &str) -> Result<XmlRpcValue, String> {
     if xml.contains("<fault>") {
-        return Err("ROS 1 XML-RPC master returned a <fault> response".to_string());
+        return Err("ROS 1 XML-RPC endpoint returned a <fault> response".to_string());
     }
     let mut cur = XmlCursor::new(xml);
     if !cur.find_and_enter("methodResponse") {
@@ -556,21 +473,19 @@ fn parse_xmlrpc_method_response(xml: &str) -> Result<XmlRpcValue, String> {
     cur.parse_value(0)
 }
 
-fn query_ros1_master(master_uri: &str) -> Result<(Vec<String>, Vec<Ros1TopicInfo>), String> {
+pub(super) fn query_ros1_master(
+    master_uri: &str,
+) -> Result<(Vec<String>, Vec<Ros1TopicInfo>), String> {
     let sys_state = xmlrpc_call(master_uri, "getSystemState", "/robostudio", XMLRPC_TIMEOUT)?;
     let topic_types = xmlrpc_call(master_uri, "getTopicTypes", "/robostudio", XMLRPC_TIMEOUT)?;
 
     let mut nodes: BTreeSet<String> = BTreeSet::new();
     let mut topic_map: BTreeMap<String, Ros1TopicInfo> = BTreeMap::new();
 
-    // getTopicTypes returns [code, statusMessage, [[topic, type], ...]]
     if let Some(arr) = topic_types.as_array() {
         let code = arr.first().and_then(XmlRpcValue::as_i64).unwrap_or(0);
         if code != 1 {
-            let msg = arr
-                .get(1)
-                .and_then(XmlRpcValue::as_str)
-                .unwrap_or("unknown error");
+            let msg = arr.get(1).and_then(XmlRpcValue::as_str).unwrap_or("unknown error");
             return Err(format!("ROS 1 getTopicTypes failed (code={code}): {msg}"));
         }
         if let Some(pairs) = arr.get(2).and_then(XmlRpcValue::as_array) {
@@ -587,6 +502,7 @@ fn query_ros1_master(master_uri: &str) -> Result<(Vec<String>, Vec<Ros1TopicInfo
                                 msg_type: ty.to_string(),
                                 publishers: Vec::new(),
                                 subscribers: Vec::new(),
+                                msg_count: 0,
                             },
                         );
                     }
@@ -595,18 +511,13 @@ fn query_ros1_master(master_uri: &str) -> Result<(Vec<String>, Vec<Ros1TopicInfo
         }
     }
 
-    // getSystemState returns [code, statusMessage, [publishers, subscribers, services]]
     if let Some(arr) = sys_state.as_array() {
         let code = arr.first().and_then(XmlRpcValue::as_i64).unwrap_or(0);
         if code != 1 {
-            let msg = arr
-                .get(1)
-                .and_then(XmlRpcValue::as_str)
-                .unwrap_or("unknown error");
+            let msg = arr.get(1).and_then(XmlRpcValue::as_str).unwrap_or("unknown error");
             return Err(format!("ROS 1 getSystemState failed (code={code}): {msg}"));
         }
         if let Some(state) = arr.get(2).and_then(XmlRpcValue::as_array) {
-            // publishers: [[topic, [node1, node2, ...]], ...]
             if let Some(pubs) = state.first().and_then(XmlRpcValue::as_array) {
                 for entry in pubs {
                     if let Some(pair) = entry.as_array() {
@@ -620,20 +531,20 @@ fn query_ros1_master(master_uri: &str) -> Result<(Vec<String>, Vec<Ros1TopicInfo
                                     }
                                 }
                             }
-                            let info = topic_map
-                                .entry(topic.to_string())
-                                .or_insert_with(|| Ros1TopicInfo {
+                            let info = topic_map.entry(topic.to_string()).or_insert_with(|| {
+                                Ros1TopicInfo {
                                     topic: topic.to_string(),
                                     msg_type: "unknown".to_string(),
                                     publishers: Vec::new(),
                                     subscribers: Vec::new(),
-                                });
+                                    msg_count: 0,
+                                }
+                            });
                             info.publishers = pub_nodes;
                         }
                     }
                 }
             }
-            // subscribers: [[topic, [node1, ...]], ...]
             if let Some(subs) = state.get(1).and_then(XmlRpcValue::as_array) {
                 for entry in subs {
                     if let Some(pair) = entry.as_array() {
@@ -647,14 +558,15 @@ fn query_ros1_master(master_uri: &str) -> Result<(Vec<String>, Vec<Ros1TopicInfo
                                     }
                                 }
                             }
-                            let info = topic_map
-                                .entry(topic.to_string())
-                                .or_insert_with(|| Ros1TopicInfo {
+                            let info = topic_map.entry(topic.to_string()).or_insert_with(|| {
+                                Ros1TopicInfo {
                                     topic: topic.to_string(),
                                     msg_type: "unknown".to_string(),
                                     publishers: Vec::new(),
                                     subscribers: Vec::new(),
-                                });
+                                    msg_count: 0,
+                                }
+                            });
                             info.subscribers = sub_nodes;
                         }
                     }
@@ -666,203 +578,79 @@ fn query_ros1_master(master_uri: &str) -> Result<(Vec<String>, Vec<Ros1TopicInfo
     Ok((nodes.into_iter().collect(), topic_map.into_values().collect()))
 }
 
-// ---------------------------------------------------------------------------
-// Thread-Safe Ros1BridgeService
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Ros1BridgeService {
-    inner: Arc<Mutex<Ros1Status>>,
+/// Calls ROS 1 Master `lookupNode("/robostudio", node_name)` -> publisher Slave XML-RPC URI.
+pub(super) fn xmlrpc_lookup_node(master_uri: &str, node_name: &str) -> Result<String, String> {
+    let resp = xmlrpc_call_params(
+        master_uri,
+        "lookupNode",
+        &[
+            XmlRpcValue::String("/robostudio".to_string()),
+            XmlRpcValue::String(node_name.to_string()),
+        ],
+        XMLRPC_TIMEOUT,
+    )?;
+    let arr = resp
+        .as_array()
+        .ok_or_else(|| "lookupNode response was not an array".to_string())?;
+    let code = arr.first().and_then(XmlRpcValue::as_i64).unwrap_or(0);
+    if code != 1 {
+        let msg = arr.get(1).and_then(XmlRpcValue::as_str).unwrap_or("lookup failed");
+        return Err(format!("lookupNode({node_name}) failed (code={code}): {msg}"));
+    }
+    arr.get(2)
+        .and_then(XmlRpcValue::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("lookupNode({node_name}) missing URI string"))
 }
 
-impl Default for Ros1BridgeService {
-    fn default() -> Self {
-        Self::new(DEFAULT_ROS1_MASTER_URI)
+/// Calls ROS 1 Publisher Slave `requestTopic("/robostudio", topic, [["TCPROS"]])`
+/// and returns the negotiated `(tcpros_host, tcpros_port)`.
+pub(super) fn xmlrpc_request_topic(
+    publisher_uri: &str,
+    topic: &str,
+) -> Result<(String, u16), String> {
+    let protocols = XmlRpcValue::Array(vec![XmlRpcValue::Array(vec![XmlRpcValue::String(
+        "TCPROS".to_string(),
+    )])]);
+    let resp = xmlrpc_call_params(
+        publisher_uri,
+        "requestTopic",
+        &[
+            XmlRpcValue::String("/robostudio".to_string()),
+            XmlRpcValue::String(topic.to_string()),
+            protocols,
+        ],
+        XMLRPC_TIMEOUT,
+    )?;
+    let arr = resp
+        .as_array()
+        .ok_or_else(|| "requestTopic response was not an array".to_string())?;
+    let code = arr.first().and_then(XmlRpcValue::as_i64).unwrap_or(0);
+    if code != 1 {
+        let msg = arr.get(1).and_then(XmlRpcValue::as_str).unwrap_or("requestTopic rejected");
+        return Err(format!("requestTopic({topic}) failed (code={code}): {msg}"));
     }
-}
-
-impl Ros1BridgeService {
-    pub fn new(master_uri: impl Into<String>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Ros1Status {
-                master_uri: master_uri.into(),
-                connected: false,
-                mode: "xmlrpc_tcpros".to_string(),
-                nodes: Vec::new(),
-                topics: Vec::new(),
-                bags_loaded: 0,
-                last_error: None,
-                demo_mode: false,
-            })),
-        }
+    let proto = arr
+        .get(2)
+        .and_then(XmlRpcValue::as_array)
+        .ok_or_else(|| "requestTopic missing protocol tuple".to_string())?;
+    let proto_name = proto.first().and_then(XmlRpcValue::as_str).unwrap_or("");
+    if proto_name != "TCPROS" {
+        return Err(format!(
+            "unsupported ROS 1 transport '{proto_name}' (expected TCPROS)"
+        ));
     }
-
-    pub fn status(&self) -> Ros1Status {
-        self.inner.lock().unwrap().clone()
+    let host = proto
+        .get(1)
+        .and_then(XmlRpcValue::as_str)
+        .ok_or_else(|| "requestTopic missing TCPROS host".to_string())?
+        .to_string();
+    let port_i64 = proto
+        .get(2)
+        .and_then(XmlRpcValue::as_i64)
+        .ok_or_else(|| "requestTopic missing TCPROS port".to_string())?;
+    if !(1..=65535).contains(&port_i64) {
+        return Err(format!("invalid TCPROS port {port_i64}"));
     }
-
-    pub fn connect(&self, master_uri: &str) -> Ros1Status {
-        let clean_uri = master_uri.trim().to_string();
-        let res = query_ros1_master(&clean_uri);
-        let mut guard = self.inner.lock().unwrap();
-        guard.master_uri = clean_uri;
-        guard.mode = "xmlrpc_tcpros".to_string();
-        match res {
-            Ok((nodes, topics)) => {
-                guard.connected = true;
-                guard.nodes = nodes;
-                guard.topics = topics;
-                guard.last_error = None;
-                guard.demo_mode = false;
-            }
-            Err(err) => {
-                guard.connected = false;
-                guard.last_error = Some(err);
-            }
-        }
-        guard.clone()
-    }
-
-    pub fn record_bag_loaded(&self, topics: Vec<Ros1TopicInfo>, demo_mode: bool) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.bags_loaded = guard.bags_loaded.saturating_add(1);
-        guard.demo_mode = demo_mode;
-        if !guard.connected {
-            guard.topics = topics;
-            if demo_mode && guard.nodes.is_empty() {
-                guard.nodes = vec!["/robostudio_ros1_noetic_sim".to_string()];
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::TcpListener;
-    use std::thread;
-    use std::time::Instant;
-
-    #[test]
-    fn tcpros_header_roundtrip_and_validation() {
-        let encoded = encode_tcpros_header(&[
-            ("callerid", "/robostudio_sub"),
-            ("topic", "/scan"),
-            ("type", "sensor_msgs/LaserScan"),
-            ("md5sum", "90c7ef2dc6895d81024acba2ac42f369"),
-            ("tcp_nodelay", "1"),
-        ]);
-        let decoded = decode_tcpros_header(&encoded).expect("decode tcpros");
-        assert_eq!(decoded["callerid"], "/robostudio_sub");
-        assert_eq!(decoded["topic"], "/scan");
-        assert_eq!(decoded["type"], "sensor_msgs/LaserScan");
-        assert_eq!(decoded["md5sum"], "90c7ef2dc6895d81024acba2ac42f369");
-        assert_eq!(decoded["tcp_nodelay"], "1");
-
-        // Also test Read stream helper
-        let mut cursor = std::io::Cursor::new(&encoded);
-        let decoded_stream = read_tcpros_header(&mut cursor).expect("stream tcpros");
-        assert_eq!(decoded_stream, decoded);
-
-        // Reject truncated / malformed buffers
-        assert!(decode_tcpros_header(&[0x01, 0x02]).is_err());
-        assert!(decode_tcpros_header(&[0xFF, 0x00, 0x00, 0x00, 0x01]).is_err());
-    }
-
-    #[test]
-    fn discovers_nodes_and_topics_against_mock_xmlrpc_master() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock xmlrpc");
-        let addr = listener.local_addr().unwrap();
-
-        let server_jh = thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-
-                let xml = if req.contains("<methodName>getSystemState</methodName>") {
-                    r#"<?xml version="1.0"?>
-<methodResponse><params><param><value><array><data>
-  <value><int>1</int></value>
-  <value><string>current system state</string></value>
-  <value><array><data>
-    <value><array><data>
-      <value><array><data>
-        <value><string>/scan</string></value>
-        <value><array><data><value><string>/urg_node</string></value></data></array></value>
-      </data></array></value>
-      <value><array><data>
-        <value><string>/odom</string></value>
-        <value><array><data><value><string>/base_controller</string></value></data></array></value>
-      </data></array></value>
-    </data></array></value>
-    <value><array><data>
-      <value><array><data>
-        <value><string>/scan</string></value>
-        <value><array><data><value><string>/slam_gmapping</string></value></data></array></value>
-      </data></array></value>
-    </data></array></value>
-    <value><array><data></data></array></value>
-  </data></array></value>
-</data></array></value></param></params></methodResponse>"#
-                } else {
-                    r#"<?xml version="1.0"?>
-<methodResponse><params><param><value><array><data>
-  <value><int>1</int></value>
-  <value><string>topic types</string></value>
-  <value><array><data>
-    <value><array><data><value><string>/scan</string></value><value><string>sensor_msgs/LaserScan</string></value></data></array></value>
-    <value><array><data><value><string>/odom</string></value><value><string>nav_msgs/Odometry</string></value></data></array></value>
-  </data></array></value>
-</data></array></value></param></params></methodResponse>"#
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
-                    xml.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-
-        let bridge = Ros1BridgeService::default();
-        let status = bridge.connect(&format!("http://{addr}"));
-        server_jh.join().expect("mock xmlrpc join");
-
-        assert!(status.connected, "err: {:?}", status.last_error);
-        assert_eq!(status.mode, "xmlrpc_tcpros");
-        assert!(status.nodes.contains(&"/urg_node".to_string()));
-        assert!(status.nodes.contains(&"/base_controller".to_string()));
-        assert!(status.nodes.contains(&"/slam_gmapping".to_string()));
-        assert_eq!(status.topics.len(), 2);
-        let scan = status
-            .topics
-            .iter()
-            .find(|t| t.topic == "/scan")
-            .expect("/scan topic");
-        assert_eq!(scan.msg_type, "sensor_msgs/LaserScan");
-        assert_eq!(scan.publishers, vec!["/urg_node".to_string()]);
-        assert_eq!(scan.subscribers, vec!["/slam_gmapping".to_string()]);
-    }
-
-    #[test]
-    fn offline_master_fails_fast_cleanly() {
-        // Reserve & drop a local port so nothing listens on it
-        let closed_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let bridge = Ros1BridgeService::default();
-        let t0 = Instant::now();
-        let st = bridge.connect(&format!("http://127.0.0.1:{closed_port}"));
-        assert!(!st.connected);
-        assert!(st.last_error.is_some());
-        assert!(
-            t0.elapsed() < Duration::from_millis(1500),
-            "expected fast failure, took {:?}",
-            t0.elapsed()
-        );
-    }
+    Ok((host, port_i64 as u16))
 }

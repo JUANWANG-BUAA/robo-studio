@@ -4,7 +4,7 @@
     <div
       ref="canvasMountRef"
       class="vp-canvas-mount"
-      :class="{ 'is-measuring': measureActive || navGoalActive }"
+      :class="{ 'is-measuring': measureActive || annotateActive || navGoalActive }"
       @pointerdown="onPointerDown"
       @pointerup="onPointerUp"
     />
@@ -118,23 +118,25 @@
         </template>
       </div>
 
-      <!-- 3D Two-Point Measurement -->
+      <!-- 3D Space Measurement Ruler & 3D Box Annotation Tools -->
       <div class="vp-pill-group">
         <button
           type="button"
           class="vp-btn"
           :class="{ 'is-ok': measureActive }"
+          title="3D 测距尺：在场景中依次点击 A / B 两点测量 Δd / Δxy / Δz / θ"
           @click="toggleMeasureMode"
         >
-          3D测距{{ measureActive ? '中' : '' }}
+          测距{{ measureActive ? '中' : '' }}
         </button>
         <button
-          v-if="measurement.pointA !== null"
           type="button"
-          class="vp-btn vp-btn--subtle"
-          @click="clearMeasurement"
+          class="vp-btn"
+          :class="{ 'is-warn': annotateActive }"
+          title="交互式 3D 标注框：点击地面放置带类别标签的 3D 包围盒并支持导出 JSON / KITTI"
+          @click="toggleAnnotateMode"
         >
-          清除
+          3D 标注{{ annotateActive ? '中' : '' }}
         </button>
       </div>
 
@@ -206,9 +208,9 @@
       </div>
     </div>
 
-    <!-- Floating Interaction Hint / Measurement Result HUD Chips -->
+    <!-- Floating Interaction Hint / Measurement & Annotation HUD Chips -->
     <div
-      v-if="measureActive || measurement.pointA !== null || navGoalActive || gizmoMode !== 'off'"
+      v-if="measureActive || annotateActive || navGoalActive || gizmoMode !== 'off'"
       class="vp-overlay-stack"
     >
       <div v-if="navGoalActive" class="vp-measure-chip vp-measure-chip--ok">
@@ -222,17 +224,28 @@
           {{
             gizmoMode === 'extrinsics'
               ? '3D Gizmo（传感器外参）：拖拽坐标轴实时微调 LiDAR-Camera 平移外参'
-              : '3D Gizmo（末端目标）：拖拽靶标轴实时驱控 6-DoF 机械臂逆运动学目标'
+              : '3D Gizmo（末端 IK）：拖拽靶标实时求解 6-DoF 逆运动学'
           }}
         </span>
+        <template v-if="gizmoMode === 'ee_target' && latestIk">
+          <span
+            class="vp-ik-tag"
+            :class="latestIk.converged ? 'is-ok' : 'is-warn'"
+          >
+            {{ latestIk.converged ? '收敛 ✓' : '边界夹紧' }}
+          </span>
+          <span class="vp-measure-delta">
+            err {{ latestIk.pos_error_mm.toFixed(1) }}mm · {{ latestIk.iterations }}it · μ={{ latestIk.manipulability.toFixed(3) }}
+          </span>
+        </template>
       </div>
 
-      <div v-if="measureActive || measurement.pointA !== null" class="vp-measure-chip">
+      <!-- Active 3D Measurement Ruler Chip (only visible when 测距 tool is active) -->
+      <div v-if="measureActive" class="vp-measure-chip vp-measure-chip--interactive">
         <template v-if="measurement.distanceM !== null">
-          <span class="vp-measure-title">D = {{ measurement.distanceM.toFixed(2) }} m</span>
+          <span class="vp-measure-title">Δd {{ measurement.distanceM.toFixed(2) }} m</span>
           <span class="vp-measure-delta">
-            (ΔX {{ formatSigned(measurement.dx) }}, ΔY {{ formatSigned(measurement.dy) }}, ΔZ
-            {{ formatSigned(measurement.dz) }})
+            Δxy {{ measurement.horizontalM.toFixed(2) }}m · Δz {{ formatSigned(measurement.verticalM) }}m · θ {{ measurement.bearingDeg.toFixed(1) }}°
           </span>
         </template>
         <template v-else-if="measurement.pointA !== null">
@@ -242,8 +255,61 @@
           </span>
         </template>
         <template v-else>
-          <span class="vp-measure-hint">3D 测距模式：在点云或地面依次点击两点 A / B</span>
+          <span class="vp-measure-hint">3D 测距尺：在点云或地面依次点击两点 A / B</span>
         </template>
+        <button
+          v-if="measurement.pointA !== null"
+          type="button"
+          class="vp-btn vp-btn--subtle"
+          @click="clearMeasurement"
+        >
+          清除测距
+        </button>
+      </div>
+
+      <!-- Active 3D Box Annotation Chip (only visible when 3D 标注 tool is active) -->
+      <div v-if="annotateActive" class="vp-measure-chip vp-measure-chip--warn vp-measure-chip--interactive">
+        <span class="vp-measure-hint">点击地面放置</span>
+        <div class="vp-ann-classes" role="group" aria-label="3D 标注类别">
+          <button
+            v-for="cls in annotationClasses"
+            :key="cls.id"
+            type="button"
+            class="vp-btn vp-ann-cls-btn"
+            :class="{ 'is-active': activeAnnotationClass === cls.id }"
+            @click="activeAnnotationClass = cls.id"
+          >
+            <span class="vp-ann-dot" :style="{ backgroundColor: cls.colorHex }" />
+            {{ cls.id }}
+          </button>
+        </div>
+        <span class="vp-measure-delta">{{ annotations.length }} 框</span>
+        <button
+          v-if="annotations.length > 0"
+          type="button"
+          class="vp-btn vp-btn--subtle"
+          @click="clearAnnotations"
+        >
+          清除
+        </button>
+        <button
+          type="button"
+          class="vp-btn is-accent"
+          :disabled="annotations.length === 0"
+          title="导出 3D 标注 (JSON)"
+          @click="downloadAnnotations('json')"
+        >
+          导出 3D 标注 (JSON)
+        </button>
+        <button
+          type="button"
+          class="vp-btn vp-btn--subtle"
+          :disabled="annotations.length === 0"
+          title="导出 KITTI 3D 标注 (.txt)"
+          @click="downloadAnnotations('kitti')"
+        >
+          KITTI
+        </button>
       </div>
     </div>
 
@@ -311,7 +377,12 @@ import {
   type PointColorMode,
   type ViewportStats
 } from '@/renderer/StudioSceneEngine'
-import type { MeasurementResult } from '@/renderer/layers'
+import {
+  ANNOTATION_CLASSES,
+  type AnnotatedBox3D,
+  type AnnotationClass,
+  type MeasureRulerResult
+} from '@/renderer/layers'
 
 const canvasMountRef = ref<HTMLElement | null>(null)
 let engine: StudioSceneEngine | null = null
@@ -327,14 +398,24 @@ const zSliceMin = ref(-1.0)
 const zSliceMax = ref(14.0)
 
 const measureActive = ref(false)
-const measurement = ref<MeasurementResult>({
+const measurement = ref<MeasureRulerResult>({
   pointA: null,
   pointB: null,
   distanceM: null,
+  horizontalM: 0,
+  verticalM: 0,
+  bearingDeg: 0,
   dx: 0,
   dy: 0,
   dz: 0
 })
+
+const annotateActive = ref(false)
+const annotationClasses = ANNOTATION_CLASSES
+const activeAnnotationClass = ref<AnnotationClass>('car')
+const annotations = ref<AnnotatedBox3D[]>([])
+
+const latestIk = computed(() => studioStream.latestIkSolution.value)
 
 const navGoalActive = ref(false)
 const activeNavGoal = ref<NavGoal | null>(null)
@@ -390,7 +471,8 @@ const quickLayers: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'layer-vehicle-tf', label: '车体TF' },
   { id: 'layer-vla-overlay', label: 'VLA' },
   { id: 'layer-urdf-model', label: 'URDF' },
-  { id: 'layer-gaussian-splats', label: '3DGS' }
+  { id: 'layer-gaussian-splats', label: '3DGS' },
+  { id: 'layer-measure-annotate', label: '测距/标注' }
 ]
 
 const gizmoLabel = computed(() => {
@@ -446,12 +528,23 @@ function syncZSlice(changed: 'min' | 'max'): void {
   }
 }
 
-function toggleMeasureMode(): void {
-  measureActive.value = !measureActive.value
-  if (measureActive.value && navGoalActive.value) {
+function deactivateAllPointerTools(): void {
+  measureActive.value = false
+  annotateActive.value = false
+  if (navGoalActive.value) {
     navGoalActive.value = false
     engine?.setNavGoalMode(false)
   }
+  if (gizmoMode.value !== 'off') {
+    gizmoMode.value = 'off'
+    engine?.setGizmoMode('off')
+  }
+}
+
+function toggleMeasureMode(): void {
+  const next = !measureActive.value
+  deactivateAllPointerTools()
+  measureActive.value = next
 }
 
 function clearMeasurement(): void {
@@ -460,18 +553,49 @@ function clearMeasurement(): void {
     pointA: null,
     pointB: null,
     distanceM: null,
+    horizontalM: 0,
+    verticalM: 0,
+    bearingDeg: 0,
     dx: 0,
     dy: 0,
     dz: 0
   }
 }
 
+function toggleAnnotateMode(): void {
+  const next = !annotateActive.value
+  deactivateAllPointerTools()
+  annotateActive.value = next
+}
+
+function clearAnnotations(): void {
+  engine?.clearAnnotations()
+  annotations.value = []
+}
+
+function downloadAnnotations(format: 'json' | 'kitti'): void {
+  if (!engine || annotations.value.length === 0) return
+  const content =
+    format === 'json' ? engine.exportAnnotationsJson() : engine.exportAnnotationsKitti()
+  const mime = format === 'json' ? 'application/json;charset=utf-8' : 'text/plain;charset=utf-8'
+  const ext = format === 'json' ? 'json' : 'txt'
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = `robostudio_3d_annotations_${stamp}.${ext}`
+  document.body.appendChild(anchor)
+  anchor.click()
+  document.body.removeChild(anchor)
+  URL.revokeObjectURL(url)
+}
+
 function toggleNavGoalMode(): void {
-  navGoalActive.value = !navGoalActive.value
-  if (navGoalActive.value && measureActive.value) {
-    measureActive.value = false
-  }
-  engine?.setNavGoalMode(navGoalActive.value)
+  const next = !navGoalActive.value
+  deactivateAllPointerTools()
+  navGoalActive.value = next
+  engine?.setNavGoalMode(next)
 }
 
 function cycleGizmoMode(): void {
@@ -481,6 +605,14 @@ function cycleGizmoMode(): void {
       : gizmoMode.value === 'extrinsics'
         ? 'ee_target'
         : 'off'
+  if (next !== 'off') {
+    measureActive.value = false
+    annotateActive.value = false
+    if (navGoalActive.value) {
+      navGoalActive.value = false
+      engine?.setNavGoalMode(false)
+    }
+  }
   gizmoMode.value = next
   engine?.setGizmoMode(next)
 }
@@ -507,13 +639,21 @@ function onPointerDown(evt: PointerEvent): void {
 }
 
 function onPointerUp(evt: PointerEvent): void {
-  if (!measureActive.value || navGoalActive.value || downButton !== 0 || !engine) return
+  if ((!measureActive.value && !annotateActive.value) || navGoalActive.value || gizmoMode.value !== 'off' || downButton !== 0 || !engine) {
+    return
+  }
   const moved = Math.hypot(evt.clientX - downX, evt.clientY - downY)
   if (moved > 5) return // Ignore orbit drags
 
   const picked = engine.pickWorldPoint(evt.clientX, evt.clientY)
   if (!picked) return
-  measurement.value = engine.addMeasurePoint(picked)
+
+  if (measureActive.value) {
+    measurement.value = engine.addMeasurePoint(picked)
+  } else if (annotateActive.value) {
+    engine.addAnnotationBox(picked, activeAnnotationClass.value)
+    annotations.value = engine.getAnnotations()
+  }
 }
 
 function isLayerOn(id: string): boolean {
@@ -783,6 +923,55 @@ onBeforeUnmount(() => {
   &.vp-measure-chip--accent {
     border-color: #598b8d;
   }
+
+  &.vp-measure-chip--warn {
+    border-color: #c8a45d;
+  }
+
+  &.vp-measure-chip--interactive {
+    pointer-events: auto;
+    flex-wrap: wrap;
+  }
+}
+
+.vp-ik-tag {
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+
+  &.is-ok {
+    background: #203229;
+    border: 1px solid #7ea882;
+    color: #c3e2c6;
+  }
+
+  &.is-warn {
+    background: #332c1f;
+    border: 1px solid #c8a45d;
+    color: #e8cf94;
+  }
+}
+
+.vp-ann-classes {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.vp-ann-cls-btn {
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+
+.vp-ann-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .vp-measure-title {

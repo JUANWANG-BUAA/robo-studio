@@ -9,6 +9,7 @@
 //! - `cdr_dynamic`: Dynamic ROS 2 `.msg` schema parser & OMG CDR runtime reflection
 //! - `h264`: Pure-Rust ITU-T H.264 Baseline Profile Level 3.0 (`avc1.42001e`) Annex-B encoder
 //! - `h264_nal`: Zero-transcode H.264/H.265 NAL parser, AVCC-to-Annex-B converter & SPS/PPS cache
+//! - `ik`: Pure-Rust 6-DoF Damped-Least-Squares (Levenberg-Marquardt) Inverse Kinematics for SO-101
 //! - `stl_mesh`: Procedural high-detail Binary STL robot meshes for `package://` serving
 //! - `tf`: SE(3) transforms, ZYX Euler <-> Quaternion, SLERP, and kinematic `TfTree`
 //! - `slam`: `PoseGraph` data structures and ATE/RPE trajectory accuracy metrics
@@ -26,6 +27,7 @@ pub mod cdr_dynamic;
 pub mod dataset;
 pub mod h264;
 pub mod h264_nal;
+pub mod ik;
 pub mod jpeg;
 pub mod mcap_reader;
 pub mod mcap_stream;

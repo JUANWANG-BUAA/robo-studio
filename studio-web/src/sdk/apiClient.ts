@@ -4,6 +4,7 @@ import type {
   DebugStatsPayload,
   EpisodeSliceResult,
   ExtrinsicsConfig,
+  IkSolution,
   IngestScalarsResult,
   McapFileSummary,
   NavGoal,
@@ -12,6 +13,7 @@ import type {
   PersistedDiyPlugin,
   Ros1DemoBagResult,
   Ros1Status,
+  Ros1SubscribeResult,
   Ros1TopicInfo,
   Ros2CdrDecodeRequest,
   Ros2CdrDecodeResponse,
@@ -505,6 +507,86 @@ export class StudioApiClient {
     return Boolean(res && res.ok !== false)
   }
 
+  async solveRobotIk(
+    target: [number, number, number],
+    seedJoints?: number[]
+  ): Promise<IkSolution> {
+    const fallback: IkSolution = {
+      ok: false,
+      joints: [],
+      names: [],
+      achieved_ee: [0, 0, 0],
+      target_ee: [target[0], target[1], target[2]],
+      pos_error_mm: 0,
+      iterations: 0,
+      converged: false,
+      manipulability: 0
+    }
+    try {
+      const payload =
+        seedJoints && seedJoints.length > 0
+          ? { target, seed_joints: seedJoints }
+          : { target }
+      const resp = await fetch('/api/robot/ik', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      })
+      const text = await resp.text()
+      if (!text) {
+        return {
+          ...fallback,
+          ok: resp.ok,
+          error: resp.ok ? undefined : `IK 求解失败 (HTTP ${resp.status})`
+        }
+      }
+      const raw = JSON.parse(text) as Record<string, unknown>
+      const ok = Boolean((raw.ok ?? resp.ok) && resp.ok)
+      const joints = Array.isArray(raw.joints)
+        ? raw.joints.map((n) => Number(n)).filter((n) => Number.isFinite(n))
+        : []
+      const names = Array.isArray(raw.names) ? raw.names.map(String) : []
+      const toVec3 = (v: unknown, def: [number, number, number]): [number, number, number] => {
+        if (Array.isArray(v) && v.length >= 3) {
+          const x = Number(v[0])
+          const y = Number(v[1])
+          const z = Number(v[2])
+          if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+            return [x, y, z]
+          }
+        }
+        return def
+      }
+      const achieved = toVec3(raw.achieved_ee, [0, 0, 0])
+      const targetEe = toVec3(raw.target_ee, [target[0], target[1], target[2]])
+      const posErrMm = Number(raw.pos_error_mm ?? 0)
+      const iterations = Number(raw.iterations ?? 0)
+      const manipulability = Number(raw.manipulability ?? 0)
+      return {
+        ok,
+        joints,
+        names,
+        achieved_ee: achieved,
+        target_ee: targetEe,
+        pos_error_mm: Number.isFinite(posErrMm) ? posErrMm : 0,
+        iterations: Number.isFinite(iterations) ? iterations : 0,
+        converged: Boolean(raw.converged),
+        manipulability: Number.isFinite(manipulability) ? manipulability : 0,
+        error:
+          typeof raw.error === 'string'
+            ? raw.error
+            : !resp.ok
+              ? `IK 求解失败 (HTTP ${resp.status})`
+              : undefined
+      }
+    } catch (err) {
+      return {
+        ...fallback,
+        error: err instanceof Error ? err.message : '网络请求失败'
+      }
+    }
+  }
+
   async fetchOctreeStats(): Promise<OctreeStats | null> {
     return this.requestJson<OctreeStats>('/api/octree/stats')
   }
@@ -886,6 +968,57 @@ export class StudioApiClient {
         ok: false,
         records: 0,
         topics: [],
+        error: err instanceof Error ? err.message : '网络请求失败'
+      }
+    }
+  }
+
+  async subscribeRos1Topic(topic: string, msgType?: string): Promise<Ros1SubscribeResult> {
+    const cleanTopic = topic.trim()
+    try {
+      const resp = await fetch('/api/ros1/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          msgType ? { topic: cleanTopic, msg_type: msgType } : { topic: cleanTopic }
+        )
+      })
+      const text = await resp.text()
+      if (!text) {
+        return {
+          ok: resp.ok,
+          topic: cleanTopic,
+          msg_type: msgType,
+          subscribed: resp.ok,
+          error: resp.ok ? undefined : `订阅 ROS 1 话题失败 (HTTP ${resp.status})`
+        }
+      }
+      const raw = JSON.parse(text) as Record<string, unknown>
+      const ok = Boolean((raw.ok ?? resp.ok) && resp.ok)
+      return {
+        ok,
+        topic: typeof raw.topic === 'string' ? raw.topic : cleanTopic,
+        msg_type:
+          typeof raw.msg_type === 'string'
+            ? raw.msg_type
+            : typeof raw.type === 'string'
+              ? raw.type
+              : msgType,
+        subscribed: Boolean(raw.subscribed ?? ok),
+        message: typeof raw.message === 'string' ? raw.message : undefined,
+        error:
+          typeof raw.error === 'string'
+            ? raw.error
+            : !resp.ok
+              ? `订阅 ROS 1 话题失败 (HTTP ${resp.status})`
+              : undefined
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        topic: cleanTopic,
+        msg_type: msgType,
+        subscribed: false,
         error: err instanceof Error ? err.message : '网络请求失败'
       }
     }

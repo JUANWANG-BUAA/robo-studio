@@ -15,6 +15,7 @@ import DevInspectorPanel from '../plugins/DevInspectorPanel.vue'
 import MultiCamVideoPanel from '../plugins/MultiCamVideoPanel.vue'
 import UrdfControlPanel from '../plugins/UrdfControlPanel.vue'
 import { WAVE2_PANEL_MANIFESTS } from '../plugins/index'
+import { MeasureAnnotateLayer } from '../renderer/layers/MeasureAnnotateLayer'
 
 class StudioPluginRegistry {
   readonly panels: Ref<PanelPluginManifest[]> = ref([])
@@ -125,7 +126,14 @@ export function registerBuiltinPlugins(): void {
     category: '3D',
     description: '高密度体素地图、实时激光扫描、位姿图回环、VLA 规划轨迹与机器人模型 GPU 渲染视口',
     icon: '3D',
-    entityPaths: ['/map/voxels', '/lidar/scan', '/slam/pose_graph', '/tf', '/vla/plan_and_semantics'],
+    entityPaths: [
+      '/map/voxels',
+      '/lidar/scan',
+      '/slam/pose_graph',
+      '/tf',
+      '/vla/plan_and_semantics',
+      '/tools/measure_annotate'
+    ],
     component: Viewport3DPanel
   })
 
@@ -158,7 +166,15 @@ export function registerBuiltinPlugins(): void {
     category: 'System',
     description: '3D 图层插件显隐开关、实时数据流 EntityPath 频率监控与已注册插件清单',
     icon: 'ENT',
-    entityPaths: ['/map/voxels', '/lidar/scan', '/camera/rgb', '/slam/pose_graph', '/tf', '/vla/plan_and_semantics'],
+    entityPaths: [
+      '/map/voxels',
+      '/lidar/scan',
+      '/camera/rgb',
+      '/slam/pose_graph',
+      '/tf',
+      '/vla/plan_and_semantics',
+      '/tools/measure_annotate'
+    ],
     component: EntityTreePanel
   })
 
@@ -229,6 +245,9 @@ export function registerBuiltinPlugins(): void {
   for (const manifest of WAVE2_PANEL_MANIFESTS) {
     pluginRegistry.definePanelPlugin(manifest)
   }
+
+  // Register standalone 3D Measurement Ruler & Box Annotation layer plugin
+  pluginRegistry.defineSceneLayerPlugin(new MeasureAnnotateLayer())
 
   // 6 Built-in Protocol Plugins
   pluginRegistry.defineProtocolPlugin({

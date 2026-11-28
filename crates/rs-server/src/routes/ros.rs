@@ -393,6 +393,7 @@ pub(crate) fn handle_ros1_demo_bag(stream: &mut TcpStream, app: &Arc<AppState>) 
             msg_type: t.msg_type.clone(),
             publishers: vec!["/robostudio_ros1_noetic_sim".to_string()],
             subscribers: vec!["/robostudio".to_string()],
+            msg_count: t.message_count as u64,
         })
         .collect();
     app.ros1_bridge.record_bag_loaded(bridge_topics, true);
@@ -503,4 +504,51 @@ pub(crate) fn handle_ros1_demo_bag(stream: &mut TcpStream, app: &Arc<AppState>) 
             "topics": topic_summaries,
         }),
     );
+}
+
+#[derive(Debug, Deserialize)]
+struct Ros1SubscribeBody {
+    topic: String,
+    #[serde(default)]
+    msg_type: Option<String>,
+}
+
+pub(crate) fn handle_ros1_subscribe(stream: &mut TcpStream, body: &[u8], app: &Arc<AppState>) {
+    let parsed: Ros1SubscribeBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_json(
+                stream,
+                400,
+                &json!({ "ok": false, "error": format!("invalid ROS 1 subscribe JSON: {e}") }),
+            );
+            return;
+        }
+    };
+    let topic = parsed.topic.trim();
+    if topic.is_empty() {
+        send_json(stream, 400, &json!({ "ok": false, "error": "missing 'topic' field" }));
+        return;
+    }
+    let msg_type = parsed.msg_type.as_deref().unwrap_or("");
+    match app.ros1_bridge.subscribe_topic(topic, msg_type) {
+        Ok(res) => send_json(
+            stream,
+            200,
+            &json!({
+                "ok": true,
+                "subscription": res,
+                "status": app.ros1_bridge.status(),
+            }),
+        ),
+        Err(e) => send_json(
+            stream,
+            502,
+            &json!({
+                "ok": false,
+                "error": e,
+                "status": app.ros1_bridge.status(),
+            }),
+        ),
+    }
 }

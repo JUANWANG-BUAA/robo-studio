@@ -2,6 +2,14 @@ import type { SceneLayerPlugin } from '@/sdk/types'
 import { CovarianceLayer } from './CovarianceLayer'
 import { GaussianSplatLayer } from './GaussianSplatLayer'
 import { MeasureLayer, type MeasurementResult } from './MeasureLayer'
+import {
+  ANNOTATION_CLASSES,
+  MeasureAnnotateLayer,
+  type AnnotatedBox3D,
+  type AnnotationClass,
+  type AnnotationClassMeta,
+  type MeasureRulerResult
+} from './MeasureAnnotateLayer'
 import { NavGoalLayer } from './NavGoalLayer'
 import { PoseGraphLayer } from './PoseGraphLayer'
 import { TruthHeatmapLayer } from './TruthHeatmapLayer'
@@ -26,12 +34,20 @@ export {
   TruthHeatmapLayer,
   VehicleTfLayer,
   MeasureLayer,
+  MeasureAnnotateLayer,
+  ANNOTATION_CLASSES,
   VlaOverlayLayer,
   UrdfModelLayer,
   GaussianSplatLayer,
   NavGoalLayer
 }
-export type { MeasurementResult }
+export type {
+  MeasurementResult,
+  MeasureRulerResult,
+  AnnotatedBox3D,
+  AnnotationClass,
+  AnnotationClassMeta
+}
 
 export interface BuiltinSceneLayerSet {
   voxelMap: VoxelMapLayer
@@ -39,7 +55,7 @@ export interface BuiltinSceneLayerSet {
   covariance: CovarianceLayer
   truthHeatmap: TruthHeatmapLayer
   vehicleTf: VehicleTfLayer
-  measure: MeasureLayer
+  measureAnnotate: MeasureAnnotateLayer
   vlaOverlay: VlaOverlayLayer
   urdfModel: UrdfModelLayer
   gaussianSplats: GaussianSplatLayer
@@ -53,7 +69,7 @@ export function createBuiltinSceneLayers(): BuiltinSceneLayerSet {
   const covariance = new CovarianceLayer()
   const truthHeatmap = new TruthHeatmapLayer()
   const vehicleTf = new VehicleTfLayer()
-  const measure = new MeasureLayer()
+  const measureAnnotate = new MeasureAnnotateLayer()
   const vlaOverlay = new VlaOverlayLayer()
   const urdfModel = new UrdfModelLayer()
   const gaussianSplats = new GaussianSplatLayer()
@@ -65,7 +81,7 @@ export function createBuiltinSceneLayers(): BuiltinSceneLayerSet {
     covariance,
     truthHeatmap,
     vehicleTf,
-    measure,
+    measureAnnotate,
     vlaOverlay,
     urdfModel,
     gaussianSplats,
@@ -76,7 +92,7 @@ export function createBuiltinSceneLayers(): BuiltinSceneLayerSet {
       covariance,
       truthHeatmap,
       vehicleTf,
-      measure,
+      measureAnnotate,
       vlaOverlay,
       urdfModel,
       gaussianSplats,

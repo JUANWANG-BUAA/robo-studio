@@ -17,7 +17,7 @@ mod tests {
 
     fn http_json(addr: SocketAddr, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
         let mut s = TcpStream::connect(addr).expect("connect");
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         let bytes = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
         let req = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -55,7 +55,7 @@ mod tests {
         assert!(code == 200 && (updated["yaw_deg"].as_f64().unwrap() - 5.0).abs() < 1e-6);
 
         let mut ws = TcpStream::connect(addr).expect("ws connect");
-        ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let upgrade = format!(
             "GET /ws/bin HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"

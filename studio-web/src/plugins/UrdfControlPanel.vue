@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { studioStream } from '../sdk/binaryClient'
-import type { UrdfPresetId } from '../sdk/types'
+import type { IkSolution, UrdfPresetId } from '../sdk/types'
 
 interface JointDef {
   name: string
@@ -59,6 +59,14 @@ const draggingJoint = ref<string | null>(null)
 let lastUserEditMs = 0
 let throttleTimer: number | null = null
 let statusTimer: number | null = null
+
+// 6-DoF MoveIt-style Live IK state
+const ikTargetX = ref<number>(0.24)
+const ikTargetY = ref<number>(0.0)
+const ikTargetZ = ref<number>(0.32)
+const ikTargetUserEdited = ref(false)
+const solvingIk = ref(false)
+const latestIkSolution = computed<IkSolution | null>(() => studioStream.latestIkSolution.value)
 
 const activePreset = computed(() => studioStream.activeUrdfPreset.value)
 const jointStates = computed(() => studioStream.latestJointStates.value)
@@ -208,9 +216,68 @@ watch(
       }
     }
     sliderPositions.value = next
+    if (
+      !ikTargetUserEdited.value &&
+      Array.isArray(payload.ee_target) &&
+      payload.ee_target.length >= 3 &&
+      payload.ee_target.every((n) => Number.isFinite(n))
+    ) {
+      ikTargetX.value = Number(payload.ee_target[0].toFixed(3))
+      ikTargetY.value = Number(payload.ee_target[1].toFixed(3))
+      ikTargetZ.value = Number(payload.ee_target[2].toFixed(3))
+    }
   },
   { immediate: true }
 )
+
+watch(latestIkSolution, (sol) => {
+  if (!sol || !sol.ok) return
+  if (!ikTargetUserEdited.value) {
+    ikTargetX.value = Number(sol.target_ee[0].toFixed(3))
+    ikTargetY.value = Number(sol.target_ee[1].toFixed(3))
+    ikTargetZ.value = Number(sol.target_ee[2].toFixed(3))
+  }
+})
+
+async function solveAndExecuteIk(): Promise<void> {
+  if (solvingIk.value) return
+  const tx = Number(ikTargetX.value)
+  const ty = Number(ikTargetY.value)
+  const tz = Number(ikTargetZ.value)
+  if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz)) {
+    showStatus('请输入有效的三维末端目标坐标 (m)', true)
+    return
+  }
+
+  solvingIk.value = true
+  try {
+    const seedJoints = SO101_JOINTS.map((j) => sliderPositions.value[j.name] ?? 0)
+    const res = await studioStream.solveRobotIk([tx, ty, tz], seedJoints)
+    if (!res.ok) {
+      showStatus(res.error ?? 'IK 求解失败（请检查后端 /api/robot/ik）', true)
+      return
+    }
+    ikTargetUserEdited.value = false
+    if (res.joints.length > 0) {
+      lastUserEditMs = performance.now()
+      const next: Record<string, number> = { ...sliderPositions.value }
+      const count = Math.min(res.joints.length, Math.max(res.names.length, SO101_JOINTS.length))
+      for (let i = 0; i < count; i += 1) {
+        const name = res.names[i] ?? SO101_JOINTS[i]?.name
+        if (name && name in next && Number.isFinite(res.joints[i])) {
+          next[name] = res.joints[i]
+        }
+      }
+      sliderPositions.value = next
+    }
+    const badgeText = res.converged ? '收敛 ✓' : '边界夹紧'
+    showStatus(
+      `IK ${badgeText} · 误差 ${res.pos_error_mm.toFixed(2)}mm (${res.iterations} iter)`
+    )
+  } finally {
+    solvingIk.value = false
+  }
+}
 
 const liveJointRows = computed(() => {
   const payload = jointStates.value
@@ -442,6 +509,77 @@ onBeforeUnmount(() => {
         >
           抓取演示位
         </button>
+      </div>
+    </section>
+
+    <!-- 6-DoF Live IK Solver (MoveIt2 Style) -->
+    <section class="urdf-section">
+      <div class="section-head">
+        <span class="rs-section-label">6-DoF 实时 IK 求解 (MoveIt 风格)</span>
+        <span
+          v-if="latestIkSolution"
+          class="rs-badge"
+          :class="latestIkSolution.converged ? 'rs-badge--ok' : 'rs-badge--warn'"
+        >
+          {{ latestIkSolution.converged ? '收敛 ✓' : '边界夹紧' }}
+        </span>
+      </div>
+
+      <form class="ik-form" @submit.prevent="solveAndExecuteIk">
+        <div class="ik-xyz-grid">
+          <label class="ik-coord-field">
+            <span class="ik-axis ik-axis--x rs-mono">X</span>
+            <input
+              v-model.number="ikTargetX"
+              type="number"
+              step="0.01"
+              class="rs-input rs-mono ik-coord-input"
+              aria-label="IK 目标 X (m)"
+              @input="ikTargetUserEdited = true"
+            />
+          </label>
+          <label class="ik-coord-field">
+            <span class="ik-axis ik-axis--y rs-mono">Y</span>
+            <input
+              v-model.number="ikTargetY"
+              type="number"
+              step="0.01"
+              class="rs-input rs-mono ik-coord-input"
+              aria-label="IK 目标 Y (m)"
+              @input="ikTargetUserEdited = true"
+            />
+          </label>
+          <label class="ik-coord-field">
+            <span class="ik-axis ik-axis--z rs-mono">Z</span>
+            <input
+              v-model.number="ikTargetZ"
+              type="number"
+              step="0.01"
+              class="rs-input rs-mono ik-coord-input"
+              aria-label="IK 目标 Z (m)"
+              @input="ikTargetUserEdited = true"
+            />
+          </label>
+        </div>
+
+        <button
+          type="submit"
+          class="rs-btn rs-btn--primary ik-solve-btn"
+          :disabled="solvingIk"
+        >
+          {{ solvingIk ? '求解 IK 中...' : '求解 IK 并执行' }}
+        </button>
+      </form>
+
+      <div v-if="latestIkSolution" class="ik-metrics rs-mono">
+        <span>误差 {{ latestIkSolution.pos_error_mm.toFixed(2) }} mm</span>
+        <span>迭代 {{ latestIkSolution.iterations }}</span>
+        <span>可操作度 μ={{ latestIkSolution.manipulability.toFixed(4) }}</span>
+        <span class="ik-achieved">
+          EE ({{ latestIkSolution.achieved_ee[0].toFixed(3) }},
+          {{ latestIkSolution.achieved_ee[1].toFixed(3) }},
+          {{ latestIkSolution.achieved_ee[2].toFixed(3) }})
+        </span>
       </div>
     </section>
 
@@ -700,6 +838,74 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.ik-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ik-xyz-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ik-coord-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ik-axis {
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+
+  &--x {
+    color: #c26e5a;
+  }
+
+  &--y {
+    color: var(--signal-ok);
+  }
+
+  &--z {
+    color: var(--signal-blue);
+  }
+}
+
+.ik-coord-input {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}
+
+.ik-solve-btn {
+  width: 100%;
+  height: 24px;
+  font-size: 10.5px;
+}
+
+.ik-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 10px;
+  color: var(--text-soft);
+}
+
+.ik-achieved {
+  color: var(--text-faint);
 }
 
 .joints-unit {

@@ -117,11 +117,13 @@ pub(crate) fn handle_connection(mut stream: TcpStream, app: Arc<AppState>) {
         ("POST", "/api/ros2/cdr/decode") => ros::handle_ros2_cdr_decode(&mut stream, &req.body),
         ("GET", "/api/ros1/status") => ros::handle_ros1_status(&mut stream, &app),
         ("POST", "/api/ros1/connect") => ros::handle_ros1_connect(&mut stream, &req.body, &app),
+        ("POST", "/api/ros1/subscribe") => ros::handle_ros1_subscribe(&mut stream, &req.body, &app),
         ("POST", "/api/ros1/demo_bag") => ros::handle_ros1_demo_bag(&mut stream, &app),
 
-        // Robot joints, nav goal, Octree LOD, 3DGS density, video codec, URDF assets
+        // Robot joints, 6-DoF DLS IK, nav goal, Octree LOD, 3DGS density, video codec, URDF assets
         ("GET", "/api/robot/joints") => robot::handle_get_joints(&mut stream, &app),
         ("POST", "/api/robot/joints") => robot::handle_set_joints(&mut stream, &req.body, &app),
+        ("POST", "/api/robot/ik") => robot::handle_robot_ik(&mut stream, &req.body, &app),
         ("GET", "/api/nav/goal") => robot::handle_get_nav_goal(&mut stream, &app),
         ("POST", "/api/nav/goal") => robot::handle_set_nav_goal(&mut stream, &req.body, &app),
         ("GET", "/api/octree/stats") => robot::handle_octree_stats(&mut stream, &app),

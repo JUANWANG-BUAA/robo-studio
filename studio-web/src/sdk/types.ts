@@ -259,6 +259,28 @@ export interface JointStatesPayload {
   nav_goal?: NavGoal | null
 }
 
+export interface IkSolution {
+  ok: boolean
+  joints: number[]
+  names: string[]
+  achieved_ee: [number, number, number]
+  target_ee: [number, number, number]
+  pos_error_mm: number
+  iterations: number
+  converged: boolean
+  manipulability: number
+  error?: string
+}
+
+export interface Ros1SubscribeResult {
+  ok: boolean
+  topic: string
+  msg_type?: string
+  subscribed?: boolean
+  message?: string
+  error?: string
+}
+
 export interface GaussianSplatBatch {
   timestampNs: number
   seq: number

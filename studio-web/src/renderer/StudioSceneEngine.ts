@@ -2,7 +2,7 @@ import { watch, type WatchStopHandle } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
-import type { NavGoal, SceneLayerContext, SceneLayerPlugin } from '@/sdk/types'
+import type { IkSolution, NavGoal, SceneLayerContext, SceneLayerPlugin } from '@/sdk/types'
 import { studioStream } from '@/sdk/binaryClient'
 import { pluginRegistry } from '@/sdk/registry'
 import { EdlPass } from './edlShader'
@@ -10,8 +10,10 @@ import {
   createBuiltinSceneLayers,
   rosToThreePos,
   threeToRosPos,
+  type AnnotatedBox3D,
+  type AnnotationClass,
   type BuiltinSceneLayerSet,
-  type MeasurementResult
+  type MeasureRulerResult
 } from './layers'
 
 export type CameraPreset = 'free' | 'top' | 'follow' | 'side' | 'reset'
@@ -37,11 +39,12 @@ export interface StudioSceneEngineOptions {
   onStats?: (stats: ViewportStats) => void
   onNavGoalCommitted?: (goal: NavGoal) => void
   onNavGoalUpdated?: (goal: NavGoal | null) => void
+  onIkSolved?: (solution: IkSolution) => void
 }
 
 const CANVAS_BG_HEX = '#11171e'
 const SENSOR_MOUNT_NOMINAL_Z_M = 0.92
-const EE_TARGET_DISPATCH_MS = 65
+const EE_TARGET_DISPATCH_MS = 50
 
 /**
  * Creates a calm 80m x 80m metric ground grid (1m minor, 5m major) with soft radial edge fade.
@@ -185,6 +188,7 @@ export class StudioSceneEngine {
   private readonly onStats?: (stats: ViewportStats) => void
   private readonly onNavGoalCommitted?: (goal: NavGoal) => void
   private readonly onNavGoalUpdated?: (goal: NavGoal | null) => void
+  private readonly onIkSolved?: (solution: IkSolution) => void
 
   // Interactive 2D Nav Goal state
   private navGoalMode = false
@@ -199,6 +203,7 @@ export class StudioSceneEngine {
   private isGizmoDragging = false
   private lastEeDispatchMs = 0
   private pendingEeTarget: [number, number, number] | null = null
+  private ikRequestSeq = 0
 
   private rafId: number | null = null
   private lastFrameMs = 0
@@ -229,6 +234,7 @@ export class StudioSceneEngine {
     this.onStats = options.onStats
     this.onNavGoalCommitted = options.onNavGoalCommitted
     this.onNavGoalUpdated = options.onNavGoalUpdated
+    this.onIkSolved = options.onIkSolved
 
     const initW = Math.max(1, container.clientWidth)
     const initH = Math.max(1, container.clientHeight)
@@ -336,14 +342,60 @@ export class StudioSceneEngine {
     this.loop(this.lastFrameMs)
   }
 
+  private async dispatchEeIkTarget(target: [number, number, number]): Promise<void> {
+    const seq = ++this.ikRequestSeq
+    const prevJoints = studioStream.latestJointStates.value
+    const seedJoints =
+      prevJoints && prevJoints.positions.length > 0 ? prevJoints.positions : undefined
+
+    const solution = await studioStream.solveRobotIk(target, seedJoints)
+    if (this.disposed || seq !== this.ikRequestSeq) return
+
+    if (solution.ok && solution.joints.length > 0) {
+      const names =
+        solution.names.length === solution.joints.length
+          ? solution.names
+          : prevJoints && prevJoints.names.length >= solution.joints.length
+            ? prevJoints.names.slice(0, solution.joints.length)
+            : ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'].slice(
+                0,
+                solution.joints.length
+              )
+      const localPayload = {
+        timestampNs: Date.now() * 1_000_000,
+        robot_id: prevJoints?.robot_id ?? studioStream.activeUrdfPreset.value,
+        names,
+        positions: [...solution.joints],
+        velocities: prevJoints?.velocities ?? solution.joints.map(() => 0),
+        efforts: prevJoints?.efforts ?? solution.joints.map(() => 0),
+        ee_target: solution.target_ee,
+        nav_goal: prevJoints?.nav_goal ?? null
+      }
+      this.layers.urdfModel.onJointStates(localPayload)
+      this.onIkSolved?.(solution)
+    } else {
+      void studioStream.setRobotJoints({ ee_target: target })
+    }
+  }
+
   private bindTransformControls(): void {
     this.transformControls.addEventListener('dragging-changed', (evt) => {
       this.isGizmoDragging = Boolean(evt.value)
       this.controls.enabled = !this.isGizmoDragging && !this.navDragActive
-      if (!this.isGizmoDragging && this.gizmoMode === 'ee_target' && this.pendingEeTarget) {
-        const finalTarget = this.pendingEeTarget
+      if (!this.isGizmoDragging && this.gizmoMode === 'ee_target') {
+        const finalTarget =
+          this.pendingEeTarget ??
+          (() => {
+            const rosTarget = this.layers.urdfModel.worldPosToBaseRos(this.gizmoAnchor.position)
+            return [
+              Number(rosTarget[0].toFixed(3)),
+              Number(rosTarget[1].toFixed(3)),
+              Number(rosTarget[2].toFixed(3))
+            ] as [number, number, number]
+          })()
         this.pendingEeTarget = null
-        void studioStream.setRobotJoints({ ee_target: finalTarget })
+        this.layers.urdfModel.setLocalEeTarget(finalTarget)
+        void this.dispatchEeIkTarget(finalTarget)
       }
     })
 
@@ -378,7 +430,7 @@ export class StudioSceneEngine {
         if (now - this.lastEeDispatchMs >= EE_TARGET_DISPATCH_MS) {
           this.lastEeDispatchMs = now
           this.pendingEeTarget = null
-          void studioStream.setRobotJoints({ ee_target: rounded })
+          void this.dispatchEeIkTarget(rounded)
         }
       }
     })
@@ -847,16 +899,40 @@ export class StudioSceneEngine {
     return null
   }
 
-  public addMeasurePoint(rosPos: [number, number, number]): MeasurementResult {
-    return this.layers.measure.addPoint(rosPos)
+  public addMeasurePoint(rosPos: [number, number, number]): MeasureRulerResult {
+    return this.layers.measureAnnotate.addMeasurePoint(rosPos)
   }
 
   public clearMeasure(): void {
-    this.layers.measure.clear()
+    this.layers.measureAnnotate.clearMeasure()
   }
 
-  public getMeasurement(): MeasurementResult {
-    return this.layers.measure.getMeasurement()
+  public getMeasurement(): MeasureRulerResult {
+    return this.layers.measureAnnotate.getMeasurement()
+  }
+
+  public addAnnotationBox(
+    rosPos: [number, number, number],
+    classLabel: AnnotationClass,
+    yawRad = 0
+  ): AnnotatedBox3D {
+    return this.layers.measureAnnotate.addAnnotationBox(rosPos, classLabel, yawRad)
+  }
+
+  public getAnnotations(): AnnotatedBox3D[] {
+    return this.layers.measureAnnotate.getAnnotations()
+  }
+
+  public clearAnnotations(): void {
+    this.layers.measureAnnotate.clearAnnotations()
+  }
+
+  public exportAnnotationsJson(): string {
+    return this.layers.measureAnnotate.exportAnnotationsJson()
+  }
+
+  public exportAnnotationsKitti(): string {
+    return this.layers.measureAnnotate.exportAnnotationsKitti()
   }
 
   public capturePngDataUrl(): string | null {
