@@ -118,7 +118,7 @@ fn verify_h264_with_ffmpeg(bytes: &[u8], expected_w: u32, expected_h: u32, tag: 
         "ffmpeg"
     };
 
-    let probe = Command::new(ffprobe_bin)
+    let probe = match Command::new(ffprobe_bin)
         .args([
             "-v",
             "error",
@@ -131,7 +131,14 @@ fn verify_h264_with_ffmpeg(bytes: &[u8], expected_w: u32, expected_h: u32, tag: 
         ])
         .arg(&tmp)
         .output()
-        .expect("ffprobe");
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        Err(e) => panic!("ffprobe: {e}"),
+    };
     assert!(
         probe.status.success() && probe.stderr.is_empty(),
         "ffprobe error: {}",
@@ -142,12 +149,19 @@ fn verify_h264_with_ffmpeg(bytes: &[u8], expected_w: u32, expected_h: u32, tag: 
     assert!(out.contains(&format!("width={expected_w}")), "probe: {out}");
     assert!(out.contains(&format!("height={expected_h}")), "probe: {out}");
 
-    let dec = Command::new(ffmpeg_bin)
+    let dec = match Command::new(ffmpeg_bin)
         .args(["-v", "error", "-f", "h264", "-i"])
         .arg(&tmp)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .output()
-        .expect("ffmpeg");
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        Err(e) => panic!("ffmpeg: {e}"),
+    };
     let _ = fs::remove_file(&tmp);
     assert!(
         dec.status.success() && dec.stderr.is_empty(),
