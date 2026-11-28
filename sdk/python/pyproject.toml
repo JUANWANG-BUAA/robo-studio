@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "robostudio"
-version = "0.6.1"
+version = "0.7.0"
 description = "Zero-dependency Python push SDK for RoboStudio (SLAM, ROS 1/2, VLA/VLM, 3DGS, WebCodecs H.264)"
 readme = "README.md"
 license = { text = "MIT" }
